@@ -1,5 +1,7 @@
 """FastAPI server for Sarathyos."""
 
+import base64
+import io
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -32,6 +34,16 @@ async def lifespan(app: FastAPI):
     manager.stop_all()
 
 
+def validate_api_key(x_api_key: str | None) -> str:
+    """Validate API key."""
+    if x_api_key is None:
+        raise HTTPException(status_code=401, detail="Missing X-API-Key header")
+    manager = get_service_manager()
+    if not manager.validate_api_key(x_api_key):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    return x_api_key
+
+
 def create_app(config: Config | None = None) -> FastAPI:
     """Create FastAPI application."""
     if config is None:
@@ -44,15 +56,6 @@ def create_app(config: Config | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.config = config
-
-    def validate_api_key(x_api_key: Annotated[str | None, Header()] = None) -> str:
-        """Validate API key."""
-        if x_api_key is None:
-            raise HTTPException(status_code=401, detail="Missing X-API-Key header")
-        manager = get_service_manager()
-        if not manager.validate_api_key(x_api_key):
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        return x_api_key
 
     @app.middleware("http")
     async def add_process_time_header(request, call_next):
@@ -206,6 +209,274 @@ def create_app(config: Config | None = None) -> FastAPI:
         if not tts_service:
             raise HTTPException(status_code=404, detail="TTS service not available")
         return await tts_service.process_request(text, speaker)
+
+    # ===== MCP Support =====
+    # MCP (Model Context Protocol) endpoints
+
+    def get_api_key_from_auth(authorization: str = None) -> str:
+        """Extract API key from Authorization header or fall back to token file."""
+        from sarathyos.config import get_token_path
+
+        api_key = None
+        if authorization:
+            # Support Bearer token
+            if authorization.startswith("Bearer "):
+                api_key = authorization[7:]
+
+        if not api_key:
+            token_path = get_token_path()
+            if token_path.exists():
+                api_key = token_path.read_text().strip()
+
+        return api_key
+
+    @app.get("/mcp")
+    async def mcp_endpoint(
+        authorization: str = Header(None, alias="Authorization"),
+    ):
+        """MCP protocol endpoint - handle JSON-RPC requests."""
+        return {"jsonrpc": "2.0", "error": {"code": -32001, "message": "Method not found"}}
+
+    @app.post("/mcp")
+    async def mcp_post_endpoint(
+        authorization: str = Header(None, alias="Authorization"),
+        request: dict = None,
+    ):
+        """MCP protocol POST endpoint - handle JSON-RPC requests."""
+        api_key = get_api_key_from_auth(authorization)
+
+        if not api_key:
+            return JSONResponse(
+                status_code=401,
+                content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Unauthorized - provide API key"}}
+            )
+
+        validate_api_key(api_key)
+
+        if not request:
+            return {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}}
+
+        method = request.get("method", "")
+        request_id = request.get("id", 1)
+
+        # Handle MCP methods
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "stt_transcribe",
+                            "description": "Transcribe audio to text using speech-to-text",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "audio_data": {
+                                        "type": "string",
+                                        "description": "Base64 encoded audio file"
+                                    },
+                                    "api_key": {
+                                        "type": "string",
+                                        "description": "API key for authentication (optional if using Authorization header)"
+                                    }
+                                },
+                                "required": ["audio_data"]
+                            }
+                        },
+                        {
+                            "name": "tts_speak",
+                            "description": "Convert text to speech using text-to-speech",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "text": {
+                                        "type": "string",
+                                        "description": "Text to convert to speech"
+                                    },
+                                    "speaker": {
+                                        "type": "string",
+                                        "description": "Speaker voice identifier",
+                                        "default": "default"
+                                    },
+                                    "api_key": {
+                                        "type": "string",
+                                        "description": "API key for authentication (optional if using Authorization header)"
+                                    }
+                                },
+                                "required": ["text"]
+                            }
+                        },
+                        {
+                            "name": "health_check",
+                            "description": "Check health status of Sarathyos services",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "api_key": {
+                                        "type": "string",
+                                        "description": "API key for authentication (optional if using Authorization header)"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+
+        elif method == "tools/call":
+            tool_name = request.get("params", {}).get("name", "")
+            tool_args = request.get("params", {}).get("arguments", {})
+
+            try:
+                if tool_name == "stt_transcribe":
+                    return await handle_mcp_stt(tool_args, request_id)
+                elif tool_name == "tts_speak":
+                    return await handle_mcp_tts(tool_args, request_id)
+                elif tool_name == "health_check":
+                    return handle_mcp_health(tool_args, request_id)
+                else:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"}
+                    }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32603, "message": str(e)}
+                }
+
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": f"Unknown method: {method}"}
+            }
+
+    async def handle_mcp_stt(args: dict, request_id: int) -> dict:
+        """Handle MCP stt_transcribe tool call."""
+        audio_data = args.get("audio_data")
+
+        if not audio_data:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32602, "message": "audio_data is required"}
+            }
+
+        manager = get_service_manager()
+        stt_service = manager.get("stt")
+        if not stt_service:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32603, "message": "STT service not available"}
+            }
+
+        # Decode base64 audio
+        import tempfile
+        audio_bytes = base64.b64decode(audio_data)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
+        try:
+            # Create a mock UploadFile
+            class MockUploadFile(UploadFile):
+                def __init__(self, filename: str, content: bytes):
+                    super().__init__(filename)
+                    self._content = content
+
+                async def read(self, n: int = -1) -> bytes:
+                    if n == -1:
+                        return self._content
+                    return self._content[:n]
+
+                async def seek(self, offset: int) -> None:
+                    pass
+
+                async def tell(self) -> int:
+                    return len(self._content)
+
+            mock_file = MockUploadFile("audio.wav", audio_bytes)
+            result = await stt_service.process_request(mock_file)
+
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": str(result)
+                        }
+                    ]
+                }
+            }
+        finally:
+            import os
+            os.unlink(tmp_path)
+
+    async def handle_mcp_tts(args: dict, request_id: int) -> dict:
+        """Handle MCP tts_speak tool call."""
+        text = args.get("text", "")
+        speaker = args.get("speaker", "default")
+
+        if not text:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32602, "message": "text is required"}
+            }
+
+        manager = get_service_manager()
+        tts_service = manager.get("tts")
+        if not tts_service:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32603, "message": "TTS service not available"}
+            }
+
+        # Generate TTS
+        response = await tts_service.process_request(text, speaker)
+
+        # Read the audio data and return as base64
+        audio_bytes = response.body
+        audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
+
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Audio generated (base64, {len(audio_bytes)} bytes)"
+                    }
+                ]
+            }
+        }
+
+    def handle_mcp_health(args: dict, request_id: int) -> dict:
+        """Handle MCP health_check tool call."""
+        manager = get_service_manager()
+        health = manager.health_check()
+
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": str(health)
+                    }
+                ]
+            }
+        }
 
     return app
 

@@ -15,6 +15,7 @@ dependencies = [
     "parler-tts>=0.2.3",
     "torch>=2.0.0",
     "torchaudio>=2.0.0",
+    "fastapi-mcp>=0.4.0",
 ]
 
 [project.scripts]
