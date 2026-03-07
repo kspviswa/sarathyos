@@ -62,16 +62,13 @@ def register_services(config: Config) -> None:
         stt_service = STTService(
             whisper_cli=config.paths.whisper_cli,
             model_path=config.paths.whisper_model,
-            model=config.services["stt"].model,
         )
         manager.register(stt_service)
 
     # Register TTS service if enabled
     if config.services.get("tts", None) and config.services["tts"].enabled:
         tts_service = TTSService(
-            models_dir=config.paths.models_dir,
-            model_name=config.services["tts"].model,
-            model_path=config.paths.tts_model,
+            models_dir=config.paths.tts_model_dir,
         )
         manager.register(tts_service)
 

@@ -182,16 +182,13 @@ server:
 paths:
   whisper_cli: "whisper-cli"
   whisper_model: "/path/to/ggml-base.bin"
-  models_dir: "./indic-models"
-  tts_model: "/path/to/parler-tts-model"
+  tts_model_dir: "./indic-models"
 
 services:
   stt:
     enabled: true
-    model: "base"
   tts:
     enabled: true
-    model: "indic-parler-tts"
 
 logging:
   level: "INFO"

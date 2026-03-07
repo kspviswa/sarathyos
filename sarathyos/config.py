@@ -22,8 +22,7 @@ class PathsConfig:
 
     whisper_cli: str = "whisper-cli"
     whisper_model: str = ""
-    models_dir: str = "./indic-models"
-    tts_model: str = ""
+    tts_model_dir: str = "./indic-models"
 
 
 @dataclass
@@ -31,7 +30,6 @@ class ServiceConfig:
     """Individual service configuration."""
 
     enabled: bool = True
-    model: str = "base"
 
 
 @dataclass
@@ -87,7 +85,9 @@ class Config:
         if whisper_cli := os.getenv("SARATHYOS_WHISPER_CLI"):
             config.paths.whisper_cli = whisper_cli
         if models_dir := os.getenv("SARATHYOS_MODELS_DIR"):
-            config.paths.models_dir = models_dir
+            config.paths.tts_model_dir = models_dir
+        if tts_model_dir := os.getenv("SARATHYOS_TTS_MODEL_DIR"):
+            config.paths.tts_model_dir = tts_model_dir
         if log_level := os.getenv("SARATHYOS_LOG_LEVEL"):
             config.logging.level = log_level
 
@@ -100,11 +100,10 @@ class Config:
             "paths": {
                 "whisper_cli": self.paths.whisper_cli,
                 "whisper_model": self.paths.whisper_model,
-                "models_dir": self.paths.models_dir,
-                "tts_model": self.paths.tts_model,
+                "tts_model_dir": self.paths.tts_model_dir,
             },
             "services": {
-                name: {"enabled": svc.enabled, "model": svc.model}
+                name: {"enabled": svc.enabled}
                 for name, svc in self.services.items()
             },
             "logging": {

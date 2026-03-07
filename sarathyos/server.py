@@ -2,12 +2,15 @@
 
 import base64
 import io
+import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from sarathyos import __version__
@@ -55,6 +58,16 @@ def create_app(config: Config | None = None) -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+
+    # Add CORS middleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     app.state.config = config
 
     @app.middleware("http")
@@ -158,14 +171,15 @@ def create_app(config: Config | None = None) -> FastAPI:
                         "description": "Convert text to speech",
                         "headers": {
                             "X-API-Key": "Your API key (required)",
-                            "Content-Type": "application/json",
+                            "Content-Type": "multipart/form-data",
                         },
                         "request": {
-                            "type": "application/json",
-                            "schema": {
-                                "text": {"type": "string", "description": "Text to convert to speech"},
-                                "speaker": {"type": "string", "description": "Speaker voice identifier", "default": "default"},
-                            },
+                            "type": "multipart/form-data",
+                            "fields": [
+                                {"name": "text", "type": "string", "description": "Text to convert to speech", "required": True},
+                                {"name": "speaker", "type": "string", "description": "Speaker voice identifier", "default": "default"},
+                                {"name": "description", "type": "string", "description": "Optional voice description/prompt", "required": False},
+                            ],
                             "example": {"text": "Hello world", "speaker": "default"},
                         },
                         "response": {
@@ -200,6 +214,7 @@ def create_app(config: Config | None = None) -> FastAPI:
     async def tts_endpoint(
         text: str = Form(...),
         speaker: str = Form("default"),
+        description: str = Form(None),
         x_api_key: Annotated[str, Header()] = None,
     ):
         """TTS endpoint - convert text to speech."""
@@ -208,7 +223,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         tts_service = manager.get("tts")
         if not tts_service:
             raise HTTPException(status_code=404, detail="TTS service not available")
-        return await tts_service.process_request(text, speaker)
+        return await tts_service.process_request(text, speaker, description)
 
     # ===== MCP Support =====
     # MCP (Model Context Protocol) endpoints
@@ -307,6 +322,10 @@ def create_app(config: Config | None = None) -> FastAPI:
                                         "type": "string",
                                         "description": "Speaker voice identifier",
                                         "default": "default"
+                                    },
+                                    "description": {
+                                        "type": "string",
+                                        "description": "Optional voice description/prompt for the speaker characteristics"
                                     },
                                     "api_key": {
                                         "type": "string",
@@ -432,6 +451,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         """Handle MCP tts_speak tool call."""
         text = args.get("text", "")
         speaker = args.get("speaker", "default")
+        description = args.get("description", None)
 
         if not text:
             return {
@@ -450,7 +470,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             }
 
         # Generate TTS
-        response = await tts_service.process_request(text, speaker)
+        response = await tts_service.process_request(text, speaker, description)
 
         # Read the audio data and return as base64
         audio_bytes = response.body
@@ -462,8 +482,9 @@ def create_app(config: Config | None = None) -> FastAPI:
             "result": {
                 "content": [
                     {
-                        "type": "text",
-                        "text": f"Audio generated (base64, {len(audio_bytes)} bytes)"
+                        "type": "audio",
+                        "data": audio_b64,
+                        "mimeType": "audio/wav"
                     }
                 ]
             }
@@ -492,12 +513,85 @@ def create_app(config: Config | None = None) -> FastAPI:
 
 def run_server(config: Config) -> None:
     """Run the server."""
+    # Get the log path for uvicorn
+    log_path = Path(config.logging.file).expanduser()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Suppress noisy third-party loggers
+    suppress_loggers = [
+        "urllib3",
+        "urllib3.connectionpool",
+        "transformers",
+        "transformers.modeling_utils",
+        "transformers.tokenization_utils",
+        "huggingface_hub",
+        "httpstream",
+        "requests",
+        "parler_tts",
+        "parler_tts.modeling_parler_tts",
+        "python_multipart",
+        "python_multipart.multipart",
+    ]
+    for logger_name in suppress_loggers:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+    # Configure uvicorn logging - output to both console and file
+    log_config = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {
+                "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+                "datefmt": "%Y-%m-%d %H:%M:%S",
+            },
+        },
+        "handlers": {
+            "console": {
+                "class": "logging.StreamHandler",
+                "formatter": "default",
+                "stream": "ext://sys.stdout",
+            },
+            "file": {
+                "class": "logging.FileHandler",
+                "formatter": "default",
+                "filename": str(log_path),
+                "mode": "a",
+            },
+        },
+        "loggers": {
+            "sarathyos": {
+                "level": config.logging.level.upper(),
+                "handlers": ["console", "file"],
+                "propagate": False,
+            },
+            "uvicorn": {
+                "level": config.logging.level.upper(),
+                "handlers": ["console", "file"],
+                "propagate": False,
+            },
+            "uvicorn.access": {
+                "level": "WARNING",
+                "handlers": ["console", "file"],
+                "propagate": False,
+            },
+            "parler_tts": {
+                "level": "ERROR",
+                "handlers": ["console", "file"],
+                "propagate": False,
+            },
+        },
+        "root": {
+            "level": config.logging.level.upper(),
+            "handlers": ["console", "file"],
+        },
+    }
+
     app = create_app(config)
     uvicorn.run(
         app,
         host=config.server.host,
         port=config.server.port,
-        log_level=config.logging.level.lower(),
+        log_config=log_config,
     )
 
 
