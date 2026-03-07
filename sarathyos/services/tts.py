@@ -100,6 +100,7 @@ class TTSService(HostService):
     async def process_request(self, text: str, speaker: str = "Raghav", description: str = None) -> Response:
         """Process TTS request using Parler-TTS."""
         start_time = time.time()
+        self._logger.info(f"TTS request received: text='{text[:50]}...' speaker='{speaker}'")
 
         try:
             if not self._model_loaded:
@@ -158,6 +159,7 @@ class TTSService(HostService):
 
             latency_ms = (time.time() - start_time) * 1000
             self.update_stats(latency_ms, error=False)
+            self._logger.info(f"TTS request completed: {len(audio_bytes)} bytes, latency={latency_ms:.0f}ms")
 
             return Response(
                 content=audio_bytes,
@@ -168,4 +170,5 @@ class TTSService(HostService):
         except Exception as e:
             latency_ms = (time.time() - start_time) * 1000
             self.update_stats(latency_ms, error=True)
+            self._logger.error(f"TTS request failed: {str(e)}")
             raise RuntimeError(f"TTS processing failed: {str(e)}")

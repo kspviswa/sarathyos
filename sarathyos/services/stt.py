@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import UploadFile
 
 from sarathyos.base import HostService
+from sarathyos.utils.logger import get_logger
 
 
 class STTService(HostService):
@@ -26,6 +27,7 @@ class STTService(HostService):
         self.whisper_cli = whisper_cli
         self.model_path = model_path
         self._model_loaded = False
+        self._logger = get_logger("sarathyos.stt")
 
     def _get_endpoints(self) -> list[str]:
         return ["/api/v1/stt"]
@@ -134,6 +136,8 @@ class STTService(HostService):
 
         # Get original filename to detect format
         original_filename = audio.filename or "audio"
+        self._logger.info(f"STT request received: file='{original_filename}'")
+
         # Extract extension (with or without dot)
         ext = os.path.splitext(original_filename)[1].lstrip(".").lower() if "." in original_filename else "wav"
 
@@ -184,6 +188,7 @@ class STTService(HostService):
 
                 latency_ms = (time.time() - start_time) * 1000
                 self.update_stats(latency_ms, error=False)
+                self._logger.info(f"STT request completed: text='{text[:50]}...' latency={latency_ms:.0f}ms")
 
                 return {
                     "text": text,
@@ -198,6 +203,10 @@ class STTService(HostService):
                     os.unlink(wav_path)
 
         except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            self.update_stats(latency_ms, error=True)
+            self._logger.error(f"STT request failed: {str(e)}")
+            raise RuntimeError(f"STT processing failed: {str(e)}")
             latency_ms = (time.time() - start_time) * 1000
             self.update_stats(latency_ms, error=True)
             raise RuntimeError(f"STT processing failed: {str(e)}")
