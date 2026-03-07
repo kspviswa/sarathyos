@@ -115,21 +115,20 @@ class Config:
 
 
 def get_config(config_path: str | None = None) -> Config:
-    """Get configuration, loading from file or environment."""
-    if config_path and Path(config_path).exists():
-        return Config.from_file(config_path)
+    """Get configuration from ~/.sarathyos/config.yaml."""
+    # Determine config file path
+    if config_path:
+        config_file = Path(config_path)
+    else:
+        config_file = Path("~/.sarathyos/config.yaml").expanduser()
 
-    # Try default locations
-    default_paths = [
-        Path("config.yaml"),
-        Path("~/.sarathyos/config.yaml").expanduser(),
-    ]
+    if not config_file.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {config_file}. "
+            "Please create ~/.sarathyos/config.yaml"
+        )
 
-    for path in default_paths:
-        if path.exists():
-            return Config.from_file(path)
-
-    return Config.from_env()
+    return Config.from_file(config_file)
 
 
 def get_data_dir() -> Path:
