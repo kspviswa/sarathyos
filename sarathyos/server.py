@@ -214,21 +214,10 @@ def create_app(config: Config | None = None) -> FastAPI:
     # MCP (Model Context Protocol) endpoints
 
     def get_api_key_from_auth(authorization: str = None) -> str:
-        """Extract API key from Authorization header or fall back to token file."""
-        from sarathyos.config import get_token_path
-
-        api_key = None
-        if authorization:
-            # Support Bearer token
-            if authorization.startswith("Bearer "):
-                api_key = authorization[7:]
-
-        if not api_key:
-            token_path = get_token_path()
-            if token_path.exists():
-                api_key = token_path.read_text().strip()
-
-        return api_key
+        """Extract API key from Authorization header."""
+        if authorization and authorization.startswith("Bearer "):
+            return authorization[7:]
+        return None
 
     @app.get("/mcp")
     async def mcp_endpoint(
