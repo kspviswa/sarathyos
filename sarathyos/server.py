@@ -249,7 +249,27 @@ def create_app(config: Config | None = None) -> FastAPI:
         request_id = request.get("id", 1)
 
         # Handle MCP methods
-        if method == "tools/list":
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "sarathyos",
+                        "version": __version__
+                    }
+                }
+            }
+
+        # Handle notification (no response needed)
+        if method == "initialized":
+            return None
+
+        elif method == "tools/list":
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
