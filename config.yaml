@@ -4,9 +4,9 @@ server:
 
 paths:
   whisper_cli: "whisper-cli"
-  whisper_model: "/Users/kspviswa/ws/whisper-models/ggml-base.bin"
+  whisper_model: "/path/to/ggml-base.bin"
   models_dir: "./indic-models"
-  tts_model: "/Users/kspviswa/ws/sarathyos/indic_tts/indic-models"
+  tts_model: "/path/to/parler-tts-model"
 
 services:
   stt:
