@@ -1,0 +1,21 @@
+server:
+  host: "0.0.0.0"
+  port: 18791
+
+paths:
+  whisper_cli: "whisper-cli"
+  whisper_model: "/Users/kspviswa/ws/whisper-models/ggml-base.bin"
+  models_dir: "./indic-models"
+  tts_model: "/Users/kspviswa/ws/sarathyos/indic_tts/indic-models"
+
+services:
+  stt:
+    enabled: true
+    model: "base"
+  tts:
+    enabled: true
+    model: "indic-parler-tts"
+
+logging:
+  level: "INFO"
+  file: "~/.sarathyos/logs/sarathyos.log"
