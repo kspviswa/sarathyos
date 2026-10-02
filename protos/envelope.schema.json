@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/envelope.schema.json",
+  "title": "SC Protocol Envelope",
+  "description": "Versioned wire envelope (SARATHY_CLIENTS_SPEC.md section 5.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "type",
+    "id",
+    "node",
+    "ts",
+    "payload"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_]*)*$",
+      "maxLength": 100
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Message id; correlation id for replies."
+    },
+    "node": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Originating node id."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/job.artifact.payload.schema.json",
+  "title": "job.artifact",
+  "description": "Job artifact reference (spec 5.3, 7.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job_id",
+    "path",
+    "kind"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "enum": [
+        "file",
+        "dir",
+        "diff",
+        "summary",
+        "log"
+      ]
+    },
+    "content_ref": {
+      "type": "string"
+    },
+    "size_bytes": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/node.list.payload.schema.json",
+  "title": "node.list",
+  "description": "Gateway registry query (spec 5.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "state": {
+      "type": "string"
+    },
+    "include_offline": {
+      "type": "boolean",
+      "default": true
+    }
+  }
+}

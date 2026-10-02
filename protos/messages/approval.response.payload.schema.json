@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/approval.response.payload.schema.json",
+  "title": "approval.response",
+  "description": "Viswa's decision; only the SC may persist the grant (spec 5.3, 6.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "decision"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "enum": [
+        "approve",
+        "deny",
+        "expire"
+      ]
+    },
+    "grant": {
+      "oneOf": [
+        {
+          "$ref": "https://sarathy.local/schemas/grant.schema.json"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "decided_by": {
+      "type": "string"
+    },
+    "note": {
+      "type": "string"
+    }
+  }
+}

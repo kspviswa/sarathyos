@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/capability.schema.json",
+  "title": "SC Capability",
+  "description": "Atomic unit of SC behaviour (SARATHY_CLIENTS_SPEC.md section 6).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "version",
+    "kind",
+    "risk",
+    "schema",
+    "state"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_]*)+$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "kind": {
+      "enum": [
+        "tool",
+        "job",
+        "service"
+      ]
+    },
+    "risk": {
+      "enum": [
+        "auto",
+        "ask",
+        "deny"
+      ]
+    },
+    "schema": {
+      "description": "JSON Schema of the capability arguments (MCP-shaped).",
+      "type": "object"
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "state": {
+      "enum": [
+        "registered",
+        "enabled",
+        "deprecated",
+        "disabled",
+        "removed"
+      ]
+    },
+    "deprecated_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "title": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>SC · Sarathy Client</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!--
+      The SC shell. Plain HTML + CSS + ES modules, embedded in the sc binary and
+      served from the local control surface on 127.0.0.1 (spec section 8.5).
+      No CDN, no bundler: this document is what a Tauri wrapper would load, with
+      no UI changes (job spec section F).
+    -->
+    <div id="app">
+      <div id="brand">
+        <div class="brand-mark"></div>
+        <div class="brand-text">
+          <span class="brand-name">Sarathy Client</span>
+          <span class="brand-sub">local control surface</span>
+        </div>
+      </div>
+
+      <div id="topbar">
+        <h1 id="screen-title">Status</h1>
+        <span id="shell-version"></span>
+      </div>
+
+      <div id="errorbar" hidden></div>
+
+      <nav id="nav" aria-label="Shell screens"></nav>
+
+      <main id="content"></main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

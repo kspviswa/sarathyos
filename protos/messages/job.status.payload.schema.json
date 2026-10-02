@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/job.status.payload.schema.json",
+  "title": "job.status",
+  "description": "SC -> gateway A2A state transition (spec 5.4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job_id",
+    "state"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "state": {
+      "enum": [
+        "submitted",
+        "running",
+        "input-required",
+        "completed",
+        "failed",
+        "canceled"
+      ]
+    },
+    "progress": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "message": {
+      "type": "string"
+    }
+  }
+}

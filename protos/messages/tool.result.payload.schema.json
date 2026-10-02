@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/tool.result.payload.schema.json",
+  "title": "tool.result",
+  "description": "SC -> gateway capability result (spec 5.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "call_id",
+    "ok"
+  ],
+  "properties": {
+    "call_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "data": {
+      "type": [
+        "object",
+        "array",
+        "string",
+        "number",
+        "boolean",
+        "null"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "code": {
+      "type": "string",
+      "enum": [
+        "needs_approval",
+        "denied",
+        "not_found",
+        "disabled",
+        "scope_violation",
+        "invalid_arguments",
+        "internal"
+      ]
+    }
+  }
+}

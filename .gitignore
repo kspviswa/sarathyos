@@ -208,3 +208,11 @@ __marimo__/
 
 #sarathyos
 indic_tts/*
+# ---- Sarathy Clients (SC) ----
+# Screenshots stay out of git; they are review artifacts only
+e2e/screenshots/
+# Go build artifacts (V toolchain)
+.gopkg/
+*.o
+# Local node data dir
+.sarathyos/

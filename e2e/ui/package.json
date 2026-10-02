@@ -1,0 +1,15 @@
+{
+  "name": "sc-ui-screenshots",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Headless-browser screenshot harness for the SC shell and the dashboard fleet view",
+  "scripts": {
+    "shell": "node capture_shell.mjs",
+    "dashboard": "node capture_dashboard.mjs",
+    "all": "node capture_shell.mjs && node capture_dashboard.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.55.0"
+  }
+}

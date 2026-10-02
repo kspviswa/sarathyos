@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/hello.payload.schema.json",
+  "title": "hello",
+  "description": "Handshake immediately after the SC connects (spec 5.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "node",
+    "version",
+    "capabilities_hash"
+  ],
+  "properties": {
+    "node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "type": "string"
+    },
+    "arch": {
+      "type": "string"
+    },
+    "capabilities_hash": {
+      "type": "string",
+      "minLength": 8
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "https://sarathy.local/schemas/capability.schema.json"
+      },
+      "description": "Optional full capability snapshot.",
+      "default": []
+    },
+    "paired": {
+      "type": "boolean",
+      "default": false
+    }
+  }
+}

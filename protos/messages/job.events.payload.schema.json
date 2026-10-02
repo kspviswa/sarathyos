@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/job.events.payload.schema.json",
+  "title": "job.events",
+  "description": "Streaming job events (spec 5.3, 7.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job_id",
+    "seq",
+    "kind"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "kind": {
+      "enum": [
+        "stdout",
+        "stderr",
+        "progress",
+        "subagent",
+        "log"
+      ]
+    },
+    "data": {
+      "type": [
+        "object",
+        "array",
+        "string",
+        "number",
+        "boolean",
+        "null"
+      ]
+    }
+  }
+}

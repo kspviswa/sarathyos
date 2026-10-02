@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sarathy.local/schemas/messages/capability.update.payload.schema.json",
+  "title": "capability.update",
+  "description": "Node announces capability lifecycle changes (spec 5.3, 6.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action",
+    "capabilities"
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "register",
+        "enable",
+        "deprecate",
+        "disable",
+        "remove"
+      ]
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "https://sarathy.local/schemas/capability.schema.json"
+      },
+      "description": "Capabilities affected by this action.",
+      "default": []
+    }
+  }
+}

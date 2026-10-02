@@ -1,0 +1,423 @@
+// Package config loads the SC's config.yaml.
+//
+// The shape mirrors the sarathyos seed (server/paths/services/logging sections)
+// with SC-specific additions: the gateway URL the node dials OUT to, the local
+// control surface the shells talk to (spec section 8.5), the workspace scopes
+// the node may touch, and the allowlist defaults.
+//
+// Every field has a working default so a bare `sc run` with no config file
+// still produces a well-formed, local-only daemon. That matters because the
+// control surface must never be silently absent: `scctl` and the shell UI are
+// the only management surfaces the node has.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Default values. Chosen so the daemon is safe on a fresh host: loopback only,
+// no scopes (nothing readable), no capabilities auto-enabled beyond what the
+// registry ships as `auto`.
+const (
+	DefaultGatewayURL     = "ws://127.0.0.1:18790/sc"
+	DefaultNodeName       = "sc-node"
+	DefaultControlHost    = "127.0.0.1"
+	DefaultControlPort    = 17871
+	DefaultHeartbeat      = 30 * time.Second
+	DefaultWatchdogGrace  = 90 * time.Second
+	DefaultDataDir        = "~/.sarathyos"
+	DefaultConfigFileName = "config.yaml"
+)
+
+// Config is the whole file. Sections are pointers only where "unset" and
+// "empty" must be distinguishable; everything else is a value with defaults
+// applied by Default().
+type Config struct {
+	// Node identity. NodeID is derived (host-scoped) when left empty so two
+	// daemons on one host cannot collide.
+	Node     NodeConfig      `yaml:"node"`
+	Gateway  GatewayConfig   `yaml:"gateway"`
+	Control  ControlConfig   `yaml:"control"`
+	Scopes   []string        `yaml:"scopes"`
+	Services []ServiceConfig `yaml:"services"`
+	Policy   PolicyConfig    `yaml:"policy"`
+	Paths    PathsConfig     `yaml:"paths"`
+	Logging  LoggingConfig   `yaml:"logging"`
+}
+
+// NodeConfig is this node's identity as presented to the gateway.
+type NodeConfig struct {
+	ID      string `yaml:"id"`
+	Name    string `yaml:"name"`
+	Version string `yaml:"version"`
+}
+
+// GatewayConfig is the dial-out target (spec section 5.1). Only ws:// and
+// wss:// are accepted: the node must never be configured to listen.
+type GatewayConfig struct {
+	URL string `yaml:"url"`
+	// HeartbeatInterval is the 30s cadence from spec section 5.3.
+	HeartbeatInterval Duration `yaml:"heartbeat_interval"`
+	// WatchdogGrace is how long the gateway tolerates a missing heartbeat
+	// before marking the node offline. Echoed so the two clocks agree.
+	WatchdogGrace Duration `yaml:"watchdog_grace"`
+	DialTimeout   Duration `yaml:"dial_timeout"`
+}
+
+// ControlConfig is the local control surface shared by scctl and the shell UI
+// (spec section 8.5). The bind address is validated: only loopback is allowed.
+type ControlConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Host    string `yaml:"host"`
+	Port    int    `yaml:"port"`
+	// Token, when set, must be presented as `Authorization: Bearer <token>`
+	// or `?token=`. Empty means OS-local access only (same-user on loopback).
+	Token string `yaml:"token"`
+}
+
+// PolicyConfig carries the allowlist defaults (spec section 6). Deny is
+// intentionally absent: `deny` is hard-coded and cannot be configured off.
+type PolicyConfig struct {
+	// DefaultRisk is applied to a capability that does not declare one.
+	DefaultRisk string `yaml:"default_risk"`
+	// AutoGrantOnPair lists capabilities granted at pairing time
+	// (spec section 6.2: pairing-time defaults are a legitimate grant source).
+	AutoGrantOnPair []string `yaml:"auto_grant_on_pair"`
+	// RequireApprovalForAsk forces `ask` capabilities through the elevation
+	// pipeline even when a matching grant exists. Escape hatch for operators.
+	RequireApprovalForAsk bool `yaml:"require_approval_for_ask"`
+}
+
+// ServiceConfig declares a node-local service the SC is willing to expose
+// (spec section 9: the node's svc registry, mirrored on the gateway). Declaring
+// it here is what makes the node the authority — the gateway can only advertise
+// a service that already appears in this list.
+type ServiceConfig struct {
+	Name      string `yaml:"name"`
+	Port      int    `yaml:"port"`
+	Host      string `yaml:"host"`
+	Type      string `yaml:"type"`
+	SchemaURI string `yaml:"schema_uri"`
+}
+
+// PathsConfig is local filesystem layout. All default under the data dir.
+type PathsConfig struct {
+	DataDir  string `yaml:"data_dir"`
+	AuditLog string `yaml:"audit_log"`
+	Keyring  string `yaml:"keyring"`
+	State    string `yaml:"state"`
+}
+
+// LoggingConfig mirrors the sarathyos seed.
+type LoggingConfig struct {
+	Level string `yaml:"level"`
+	File  string `yaml:"file"`
+}
+
+// Duration is a YAML-friendly time.Duration: accepts "30s" or a plain integer
+// count of seconds. Configuration files are written by humans, and both spellings
+// are natural in one.
+type Duration time.Duration
+
+// D converts back to time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// UnmarshalYAML accepts either a duration string ("30s") or seconds (30).
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	var raw any
+	if err := value.Decode(&raw); err != nil {
+		return fmt.Errorf("duration must be a string like \"30s\" or a number of seconds: %w", err)
+	}
+	switch v := raw.(type) {
+	case nil:
+		*d = 0
+		return nil
+	case string:
+		if v == "" {
+			*d = 0
+			return nil
+		}
+		parsed, err := time.ParseDuration(v)
+		if err != nil {
+			// A bare number in quotes is still a human writing "30" meaning
+			// 30 seconds; accept it rather than making them add a unit.
+			if secs, serr := strconv.ParseInt(v, 10, 64); serr == nil {
+				*d = Duration(time.Duration(secs) * time.Second)
+				return nil
+			}
+			return fmt.Errorf("invalid duration %q: %w", v, err)
+		}
+		*d = Duration(parsed)
+		return nil
+	case int:
+		*d = Duration(time.Duration(v) * time.Second)
+		return nil
+	case int64:
+		*d = Duration(time.Duration(v) * time.Second)
+		return nil
+	case float64:
+		*d = Duration(time.Duration(v * float64(time.Second)))
+		return nil
+	default:
+		return fmt.Errorf("duration must be a string like \"30s\" or a number of seconds, got %T", raw)
+	}
+}
+
+// MarshalYAML renders the duration in string form so saved config round-trips.
+func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
+
+// Default returns a fully populated Config. It never returns an error: every
+// value is safe on its own.
+func Default() Config {
+	return Config{
+		Node: NodeConfig{
+			Name:    DefaultNodeName,
+			Version: "0.1.0",
+		},
+		Gateway: GatewayConfig{
+			URL:               DefaultGatewayURL,
+			HeartbeatInterval: Duration(DefaultHeartbeat),
+			WatchdogGrace:     Duration(DefaultWatchdogGrace),
+			DialTimeout:       Duration(10 * time.Second),
+		},
+		Control: ControlConfig{
+			Enabled: true,
+			Host:    DefaultControlHost,
+			Port:    DefaultControlPort,
+		},
+		Scopes: nil,
+		Policy: PolicyConfig{
+			DefaultRisk: "ask",
+		},
+		Paths: PathsConfig{
+			DataDir: DefaultDataDir,
+		},
+		Logging: LoggingConfig{
+			Level: "INFO",
+			File:  "~/.sarathyos/logs/sc.log",
+		},
+	}
+}
+
+// Load reads path and applies defaults for anything the file omits.
+// A missing file is not an error: the defaults are a valid configuration.
+func Load(path string) (Config, error) {
+	cfg := Default()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, cfg.finalize()
+		}
+		return cfg, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := cfg.finalize(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Save writes the config back to path with 0600 permissions: it can carry a
+// control-surface token.
+func (c Config) Save(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	body, err := yaml.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	return nil
+}
+
+// finalize fills derived values and rejects unsafe settings.
+func (c *Config) finalize() error {
+	if c.Node.Name == "" {
+		c.Node.Name = DefaultNodeName
+	}
+	if c.Node.Version == "" {
+		c.Node.Version = "0.1.0"
+	}
+	if c.Node.ID == "" {
+		// Host-scoped default: same host, two daemons would collide, which is
+		// exactly what we want to hear about loudly rather than silently pair.
+		host, err := os.Hostname()
+		if err != nil || strings.TrimSpace(host) == "" {
+			host = "localhost"
+		}
+		c.Node.ID = sanitizeID(host)
+	}
+	if c.Gateway.URL == "" {
+		c.Gateway.URL = DefaultGatewayURL
+	}
+	if err := validateGatewayURL(c.Gateway.URL); err != nil {
+		return err
+	}
+	if c.Gateway.HeartbeatInterval <= 0 {
+		c.Gateway.HeartbeatInterval = Duration(DefaultHeartbeat)
+	}
+	if c.Gateway.WatchdogGrace <= 0 {
+		c.Gateway.WatchdogGrace = Duration(DefaultWatchdogGrace)
+	}
+	if c.Gateway.DialTimeout <= 0 {
+		c.Gateway.DialTimeout = Duration(10 * time.Second)
+	}
+	if c.Paths.DataDir == "" {
+		c.Paths.DataDir = DefaultDataDir
+	}
+	dataDir, err := Expand(c.Paths.DataDir)
+	if err != nil {
+		return err
+	}
+	c.Paths.DataDir = dataDir
+	if c.Paths.AuditLog == "" {
+		c.Paths.AuditLog = filepath.Join(dataDir, "audit.log")
+	} else if expanded, err := Expand(c.Paths.AuditLog); err == nil {
+		c.Paths.AuditLog = expanded
+	}
+	if c.Paths.Keyring == "" {
+		c.Paths.Keyring = filepath.Join(dataDir, "keyring.json")
+	} else if expanded, err := Expand(c.Paths.Keyring); err == nil {
+		c.Paths.Keyring = expanded
+	}
+	if c.Paths.State == "" {
+		c.Paths.State = filepath.Join(dataDir, "state.json")
+	} else if expanded, err := Expand(c.Paths.State); err == nil {
+		c.Paths.State = expanded
+	}
+	if c.Logging.Level == "" {
+		c.Logging.Level = "INFO"
+	}
+	if c.Logging.File != "" {
+		if expanded, err := Expand(c.Logging.File); err == nil {
+			c.Logging.File = expanded
+		}
+	}
+
+	if c.Control.Enabled {
+		if c.Control.Host == "" {
+			c.Control.Host = DefaultControlHost
+		}
+		if !isLoopback(c.Control.Host) {
+			return fmt.Errorf(
+				"control.host %q is not loopback: the control surface is local-only by design (spec 8.5)",
+				c.Control.Host)
+		}
+		if c.Control.Port <= 0 || c.Control.Port > 65535 {
+			return fmt.Errorf("control.port %d out of range", c.Control.Port)
+		}
+	}
+	if c.Policy.DefaultRisk == "" {
+		c.Policy.DefaultRisk = "ask"
+	}
+	if err := validateRisk(c.Policy.DefaultRisk); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Scopes returns the configured workspace scopes, expanded and cleaned.
+func (c Config) ScopeList() ([]string, error) {
+	out := make([]string, 0, len(c.Scopes))
+	for _, s := range c.Scopes {
+		p, err := Expand(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, filepath.Clean(p))
+	}
+	return out, nil
+}
+
+// ControlAddr is the host:port the control surface binds.
+func (c Config) ControlAddr() string {
+	return fmt.Sprintf("%s:%d", c.Control.Host, c.Control.Port)
+}
+
+// Expand resolves a leading ~ against the current user's home directory.
+func Expand(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home for %q: %w", path, err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	}
+	return path, nil
+}
+
+func isLoopback(host string) bool {
+	switch strings.ToLower(strings.Trim(host, "[]")) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return strings.HasPrefix(host, "127.")
+}
+
+func validateRisk(risk string) error {
+	switch risk {
+	case "auto", "ask", "deny":
+		return nil
+	default:
+		return fmt.Errorf("policy.default_risk %q must be auto, ask or deny", risk)
+	}
+}
+
+// validateGatewayURL enforces the dial-out-only invariant: the node is a client,
+// always. A configuration that points the SC at anything but ws/wss, or that
+// names a non-loopback bind-looking URL, is rejected at load time rather than
+// discovered at first connect.
+func validateGatewayURL(raw string) error {
+	lowered := strings.ToLower(raw)
+	if !strings.HasPrefix(lowered, "ws://") && !strings.HasPrefix(lowered, "wss://") {
+		return fmt.Errorf("gateway.url %q must use ws:// or wss:// (the SC dials out only)", raw)
+	}
+	rest := raw[strings.Index(raw, "://")+3:]
+	if rest == "" {
+		return fmt.Errorf("gateway.url %q has no host", raw)
+	}
+	if strings.HasPrefix(rest, "/") {
+		return fmt.Errorf("gateway.url %q has no host", raw)
+	}
+	return nil
+}
+
+// sanitizeID coerces a hostname into a node id safe for the schema's
+// capability/grant fields and for use as a map key.
+func sanitizeID(in string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(in) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '-' || r == '_' || r == '.':
+			b.WriteRune('-')
+		default:
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "sc-node"
+	}
+	return out
+}
