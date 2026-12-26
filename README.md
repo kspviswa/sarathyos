@@ -1,212 +1,101 @@
-# Sarathyos
+# Sarathy OS
 
-Host Service Framework for Sarathy - exposes STT/TTS capabilities to Docker containers.
+The node side of Sarathy: a deterministic executor daemon that lets the Sarathy
+brain (running in a VM) use your own machines without SSH, without an agent on
+the node, and without ever handing the LLM a credential.
 
-## Features
+An **SC** (Sarathy Client) is a small Go daemon. It dials out to the gateway over
+a WebSocket, proves a pairing key, and then executes only typed, pre-registered
+capabilities inside scopes you declared. Anything else returns `needs_approval`
+and is escalated to Viswa on Telegram. The allowlist and the grant store live on
+the node, so the gateway cannot widen them.
 
-- **STT (Speech-to-Text)**: Transcribe audio using whisper-cpp
-- **TTS (Text-to-Speech)**: Convert text to speech (Parler-TTS placeholder)
-- **MCP Support**: Exposes services as MCP tools for AI agents
-- **API Key Authentication**: Secure access with auto-generated tokens
-- **CLI Management**: Easy start/stop/status commands
+Full design: [`docs/SC_SPEC.md`](docs/SC_SPEC.md). Work queue and current state:
+[`ToDo.md`](ToDo.md). Agent instructions: [`CLAUDE.md`](CLAUDE.md).
 
-## Quick Start
+## Layout
 
-### Start the Service
+```
+protos/            JSON schemas: envelope, capabilities, every message payload.
+                   Single source of truth for both ends. Versioned.
+sc/                The SC runtime (Go 1.23, module sarathyos/sc).
+  cmd/sc           daemon: `sc run`, `sc pair`, `sc version`
+  cmd/scctl        terminal management over the local control API
+  internal/        protocol, registry, allowlist, capabilities, jobs,
+                   svcproxy, keyring, audit, control, config, core
+  ui/              embedded web shell (plain HTML/CSS/ES modules, no build step)
+e2e/               end-to-end proof: real daemon in a Linux network namespace,
+                   real gateway listener on the host, 45 assertions
+  gateway/         the gateway half of SC, vendored so this repo tests alone
+docs/SC_SPEC.md    the architecture spec
+```
+
+The **gateway** half (`sarathy/sc/*.py` in the private `sarathy` repo: node
+registry, job ledger, approval router, `/api/sc/*` routes, dashboard fleet view)
+is not developed here. It is vendored, unmodified, into `e2e/gateway/` so the
+end-to-end run has a real counterpart to talk to. See
+[`e2e/gateway/README.md`](e2e/gateway/README.md) for the pinned commit and how to
+refresh it.
+
+## Quickstart
+
+Build and test the daemon. No Python needed:
 
 ```bash
-# Install dependencies
-uv pip install -e .
-
-# Start in foreground (for testing)
-sarathyos start --foreground
-
-# Or start in background
-sarathyos start --background
+cd sc
+go build ./... && go vet ./... && go test ./...
+go build -o /tmp/sc ./cmd/sc && /tmp/sc version
 ```
 
-### Get API Token
+Run the daemon against your own gateway:
 
 ```bash
-sarathyos auth info
+sc pair --gateway wss://gateway.example/sc --code <pairing-key>
+sc run --foreground          # config: ~/.sarathyos/config.yaml
+scctl status                 # or: scctl ls, scctl grant ls, scctl logs
 ```
 
-### HTTP API Endpoints
+The shell UI is served by the daemon itself at `http://127.0.0.1:17871/`.
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/health` | GET | Service health check |
-| `/capabilities` | GET | List available services |
-| `/stats` | GET | Service statistics |
-| `/api/docs` | GET | API documentation |
-| `/api/v1/stt` | POST | Transcribe audio |
-| `/api/v1/tts` | POST | Text to speech |
+## End-to-end proof
 
-### Example Usage
+`e2e/run_e2e.sh` starts a real gateway listener on the host, puts the daemon
+inside a network namespace (its own network stack, so "dials out" is tested
+rather than asserted), and walks nine steps: pairing, heartbeat, an allowed
+read, a scope violation, an approval that grants and resumes, a check that the
+gateway cannot widen policy, reconnect, revoke, and `scctl`.
 
 ```bash
-# Get API token
-TOKEN=$(cat ~/.sarathyos/token)
-
-# Health check
-curl http://localhost:18791/health
-
-# Transcribe audio
-curl -X POST http://localhost:18791/api/v1/stt \
-  -H "X-API-Key: $TOKEN" \
-  -F "audio=@audio.wav"
-
-# Text to speech
-curl -X POST http://localhost:18791/api/v1/tts \
-  -H "X-API-Key: $TOKEN" \
-  -F "text=Hello world" \
-  -o output.wav
+python3 -m venv .venv-e2e
+.venv-e2e/bin/pip install -r e2e/gateway/requirements.txt
+PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh
 ```
 
-## MCP (Model Context Protocol)
+Requirements: Go toolchain, `unshare` with user namespaces, `slirp4netns` (or
+`sudo` for the veth fallback), Python 3.11+. The run prints 45 checks and cleans
+up after itself. `--keep` leaves the scratch directory for inspection;
+`--gateway-repo <path>` runs against a real `sarathy` checkout instead of the
+vendored copy.
 
-Sarathyos exposes STT and TTS as MCP tools at `/mcp` endpoint.
+`e2e/capture_*.sh` (screenshots) need the gateway repo and a browser; they are
+not part of the pass/fail bar.
 
-### MCP Endpoint
+## Status
 
-```
-http://localhost:18791/mcp
-```
+Phase 1 and most of Phase 3 of the spec are built and green: pairing, heartbeat
+watchdog, capability registry, allowlist with scopes, grants, approvals,
+`files.read`, `files.write`, `sys.info`, service descriptors, append-only audit,
+local control API, embedded shell. The `sdd` and `run` job runners are not bound
+yet, service proxying stops at the descriptor, and the Tauri wrapper does not
+exist (the web shell stands in for it). `ToDo.md` carries the ordered work with
+acceptance criteria.
 
-### Authentication
+## Legacy
 
-MCP uses Bearer token authentication. Pass the API token via:
-- `Authorization: Bearer <token>` header
-- Or `api_key` parameter in tool arguments
+`sarathyos/` (Python, FastAPI) is the March 2026 host service that exposed local
+STT/TTS over MCP. It predates SC and is kept for that use; the SC runtime is the
+Go code under `sc/`. `pyproject.toml` describes the Python package only.
 
-### Available MCP Tools
+## License
 
-| Tool | Description |
-|------|-------------|
-| `stt_transcribe` | Transcribe audio (base64 encoded) to text |
-| `tts_speak` | Convert text to speech |
-| `health_check` | Check service health status |
-
-## MCP Configuration for AI Agents
-
-### Sarathy Agent
-
-Add to your Sarathy configuration:
-
-```yaml
-mcp_servers:
-  sarathyos:
-    url: "http://host.docker.internal:18791/mcp"
-    auth:
-      type: "bearer"
-      token: "${SARATHYOS_TOKEN}"
-```
-
-Set environment variable:
-```bash
-export SARATHYOS_TOKEN=$(cat ~/.sarathyos/token)
-```
-
-### Nanobot
-
-Add to nanobot config:
-
-```json
-{
-  "mcp": {
-    "sarathyos": {
-      "url": "http://host.docker.internal:18791/mcp",
-      "auth": {
-        "type": "bearer",
-        "token": "${SARATHYOS_TOKEN}"
-      }
-    }
-  }
-}
-```
-
-### OpenClaw
-
-Add to OpenClaw configuration:
-
-```yaml
-mcp_servers:
-  - name: sarathyos
-    url: http://host.docker.internal:18791/mcp
-    auth:
-      type: bearer
-      token: ${SARATHYOS_TOKEN}
-```
-
-### Using MCP Tools
-
-Once configured, agents can use the tools directly:
-
-```
-# STT - Transcribe audio
-Use tool: stt_transcribe
-Arguments: {"audio_data": "<base64 audio>"}
-
-# TTS - Generate speech
-Use tool: tts_speak
-Arguments: {"text": "Hello world", "speaker": "default"}
-
-# Health check
-Use tool: health_check
-Arguments: {}
-```
-
-## CLI Commands
-
-```bash
-sarathyos start          # Start the service
-sarathyos stop           # Stop the service
-sarathyos status         # Check if running
-sarathyos restart        # Restart service
-sarathyos capabilities   # List available services
-sarathyos stats         # Show statistics
-sarathyos logs          # Show logs
-sarathyos auth-info     # Show API token
-sarathyos version       # Show version
-```
-
-## Configuration
-
-Default `config.yaml`:
-
-```yaml
-server:
-  host: "0.0.0.0"
-  port: 18791
-
-paths:
-  whisper_cli: "whisper-cli"
-  whisper_model: "/path/to/ggml-base.bin"
-  tts_model_dir: "./indic-models"
-
-services:
-  stt:
-    enabled: true
-  tts:
-    enabled: true
-
-logging:
-  level: "INFO"
-  file: "~/.sarathyos/logs/sarathyos.log"
-```
-
-## Access from Docker
-
-Use `host.docker.internal` to access the service from Docker:
-
-```bash
-# From inside a Docker container
-curl -X POST http://host.docker.internal:18791/api/v1/stt \
-  -H "X-API-Key: <token>" \
-  -F "audio=@audio.wav"
-```
-
-For MCP from Docker, use:
-```
-http://host.docker.internal:18791/mcp
-```
+MIT. See `LICENSE`.

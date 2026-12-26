@@ -1,7 +1,7 @@
 [project]
 name = "sarathyos"
 version = "0.1.0"
-description = "Host Service Framework for Sarathy - exposes STT/TTS capabilities to Docker"
+description = "Legacy Sarathy host service (STT/TTS over MCP). The Sarathy Client runtime is Go, under sc/."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
