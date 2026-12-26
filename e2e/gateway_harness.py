@@ -23,6 +23,7 @@ Control API (all GET/POST, JSON):
 ``POST /reconnect``     close the node's socket so it must dial back in
 ``POST /submit``        ``{job_id, type, workspace, node?}`` → job.submit
 ``POST /cancel``        ``{job_id, node?}`` → job.cancel
+``GET /job/{job_id}``   the ledger's row and timeline for one job
 ``GET  /approvals``     the approval queue
 ``GET  /health``        liveness of the harness itself
 ======================  ====================================================
@@ -89,6 +90,7 @@ class Harness:
         app.router.add_post("/harness/reconnect", self.control_reconnect)
         app.router.add_post("/harness/submit", self.control_submit)
         app.router.add_post("/harness/cancel", self.control_cancel)
+        app.router.add_get("/harness/job/{job_id}", self.control_job)
         app.router.add_get("/harness/approvals", self.control_approvals)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
@@ -218,6 +220,17 @@ class Harness:
             node, job_id, job_type, workspace, body.get("spec") or {"goal": body.get("goal", "demo")}
         )
         return web.json_response({"ok": sent, "node": node, "job_id": job_id})
+
+    async def control_job(self, request: web.Request) -> web.Response:
+        """One ledger row and its timeline: what the gateway believes, not the node."""
+        job_id = request.match_info["job_id"]
+        job = self.ledger.get(job_id)
+        return web.json_response(
+            {
+                "job": job.document() if job else None,
+                "timeline": self.ledger.timeline(job_id) if job else [],
+            }
+        )
 
     async def control_cancel(self, request: web.Request) -> web.Response:
         """Send a job.cancel, so the ledger shows a terminal state too."""

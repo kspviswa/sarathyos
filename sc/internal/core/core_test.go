@@ -16,6 +16,7 @@ import (
 	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/audit"
 	"sarathyos/sc/internal/capabilities"
+	"sarathyos/sc/internal/jobs"
 	"sarathyos/sc/internal/protocol"
 	"sarathyos/sc/internal/registry"
 )
@@ -110,6 +111,10 @@ func newHarness(t *testing.T) *harness {
 	if err := capabilities.RegisterAll(reg, []string{ws}); err != nil {
 		t.Fatal(err)
 	}
+	templates, err := jobs.RegisterTemplates(reg, []string{ws}, jobs.DefaultTemplates())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := capabilities.EnableAll(reg); err != nil {
 		t.Fatal(err)
 	}
@@ -125,12 +130,13 @@ func newHarness(t *testing.T) *harness {
 	})
 	c, err := New(Options{
 		Node: "node-a", Name: "test-node", GatewayURL: "ws://127.0.0.1:1/sc",
-		Registry: reg, Policy: pol, Audit: aud, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Registry: reg, Policy: pol, Audit: aud, Templates: templates, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PairingKey: "sc-test-key", MaxCallTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { c.StopJobs(5 * time.Second) })
 	fx := &fakeTransport{}
 	c.Attach(fx)
 	c.NoteConnected()
@@ -573,12 +579,12 @@ func TestJobSubmitIsRecordedAndReportedWithoutARunner(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("job.submit failed: %+v (%s)", res, res.Error)
 	}
-	jobs := h.core.JobsSnapshot()
-	if len(jobs) != 1 {
-		t.Fatalf("the job must appear in the local table, got %d entries", len(jobs))
+	rows := h.core.JobsSnapshot()
+	if len(rows) != 1 {
+		t.Fatalf("the job must appear in the local table, got %d entries", len(rows))
 	}
-	if jobs[0]["id"] != "job-1" || jobs[0]["state"] != "submitted" {
-		t.Fatalf("job row = %v", jobs[0])
+	if rows[0]["id"] != "job-1" || rows[0]["state"] != "submitted" {
+		t.Fatalf("job row = %v", rows[0])
 	}
 	status, ok := h.fx.last(protocol.TypeJobStatus)
 	if !ok {

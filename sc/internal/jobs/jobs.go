@@ -1,10 +1,9 @@
 // Package jobs is the SC-side job manager.
 //
-// Scope note (spec section 12, Phase 4): job *execution* is a later phase. This
-// slice ships the part that Phase 1/3 need and Phase 4 builds on — the local
-// job table and the A2A state machine the SC reports against. The SC never
-// decides a job's final state; it records the transition it observed and the
-// gateway ledger owns the outcome (spec section 5.4).
+// It implements spec section 7: the local job table, the A2A state machine the SC
+// reports against, and the executor for `run` templates (spec section 7.1). `sdd`
+// has no executor yet. The SC never decides a job's final state; it records the
+// transition it observed and the gateway ledger owns the outcome (section 5.4).
 package jobs
 
 import (
@@ -28,11 +27,10 @@ const (
 	StateCanceled      = "canceled"
 )
 
-// Job types registered for this slice (spec section 7.1). They are *registered*
-// but not yet executed: a submit for a registered type is accepted and moved to
-// `submitted`, and the daemon reports that no runner is bound yet. That is
-// honest — pretending to run `sdd` would be the worst possible outcome for a
-// node that is supposed to be a deterministic executor.
+// Job types registered on this node (spec section 7.1). A registered type without
+// an executor is accepted, moved to `submitted`, and reported as having no runner
+// bound. That is honest — pretending to run `sdd` would be the worst possible
+// outcome for a node that is supposed to be a deterministic executor.
 const (
 	TypeSDD = "sdd"
 	TypeRun = "run"
@@ -43,7 +41,7 @@ const (
 // free-form shell invocation.
 var knownTypes = map[string]string{
 	TypeSDD: "SDD job (opencode headless in a workspace) — runner not bound in this build",
-	TypeRun: "Typed job template — runner not bound in this build",
+	TypeRun: "Typed job template — runs a pre-registered command in a workspace",
 	TypeSvc: "Service bring-up — handled by svcproxy in this build",
 }
 
@@ -248,7 +246,7 @@ func (m *Manager) Counts() map[string]int {
 // RunnerBound reports whether a job type has an executor in this build.
 func RunnerBound(jobType string) bool {
 	_, known := knownTypes[jobType]
-	return known && jobType != TypeSDD && jobType != TypeRun
+	return known && jobType != TypeSDD
 }
 
 // evictLocked trims the oldest entries past the retention limit. Caller holds

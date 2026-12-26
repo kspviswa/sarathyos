@@ -129,8 +129,8 @@ func TestRunnerBoundReflectsWhatActuallyRuns(t *testing.T) {
 	if RunnerBound(TypeSDD) {
 		t.Error("sdd has no runner in this build and must not claim one")
 	}
-	if RunnerBound(TypeRun) {
-		t.Error("run templates have no runner in this build")
+	if !RunnerBound(TypeRun) {
+		t.Error("run templates execute in this build and must say so")
 	}
 	if RunnerBound("nonsense") {
 		t.Error("an unregistered type has no runner")

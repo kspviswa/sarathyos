@@ -563,7 +563,10 @@ func (e *Engine) Consume(id string) error {
 // This is the resume path of the elevation pipeline: the SC receives the
 // decision, validates it, and *it* persists the grant. The gateway cannot mint
 // a grant on the SC's behalf; it can only carry Viswa's signed-off decision.
-func (e *Engine) ApplyApprovalResponse(env protocol.ApprovalResponsePayload, sessionID string) (Grant, error) {
+//
+// jobID is the job the SC itself raised the approval for. The wire grant has no
+// job field, so a mode=task grant is bound here or it could never match.
+func (e *Engine) ApplyApprovalResponse(env protocol.ApprovalResponsePayload, sessionID, jobID string) (Grant, error) {
 	switch env.Decision {
 	case protocol.DecisionApprove:
 	case protocol.DecisionDeny, protocol.DecisionExpire:
@@ -593,6 +596,9 @@ func (e *Engine) ApplyApprovalResponse(env protocol.ApprovalResponsePayload, ses
 	}
 	if g.Mode == ModeSession && sessionID != "" {
 		g.session = sessionID
+	}
+	if g.Mode == ModeTask {
+		g.JobID = jobID
 	}
 	return e.AddGrant(g)
 }
@@ -856,6 +862,30 @@ func narrow(ceiling []string, grantScope string) []string {
 		out = append(out, grantScope)
 	}
 	return out
+}
+
+// Contains reports whether resource sits inside scope, with the same symlink-aware
+// comparison Evaluate uses. Exported so the job path does not grow its own.
+func Contains(scope, resource string) bool { return scopeCovered([]string{scope}, resource) }
+
+// CoveringScope returns the declared scope that contains resource.
+//
+// Evaluate answers needs_approval for an ungranted `ask` capability before it
+// looks at the resource, and treats "no scopes declared" as unscoped. Neither is
+// right for a job's workspace: outside every scope is a refusal no human should
+// be prompted about, and a node with no workspaces has nowhere to run anything.
+func (e *Engine) CoveringScope(capability, resource string) (string, bool) {
+	cap, ok := e.reg.Get(capability)
+	if !ok || resource == "" {
+		return "", false
+	}
+	for _, s := range cap.Scopes {
+		if Contains(s, resource) {
+			root, err := resolve(s)
+			return root, err == nil
+		}
+	}
+	return "", false
 }
 
 // scopeCovered reports whether resource falls inside any of the scopes.

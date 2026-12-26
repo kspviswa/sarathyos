@@ -334,13 +334,18 @@ func runCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := d.start(ctx); err != nil {
+	// The link has its own lifetime so it is still up when running jobs are
+	// stopped below; otherwise the gateway would show them running forever.
+	linkCtx, closeLink := context.WithCancel(context.Background())
+	defer closeLink()
+	if err := d.start(linkCtx); err != nil {
 		return err
 	}
 	d.logStartup()
 
 	<-ctx.Done()
 	d.log.Info("shutting down")
+	d.core.StopJobs(5 * time.Second)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if d.ctl != nil {
@@ -361,6 +366,10 @@ func newDaemon(cfg config.Config, cfgPath string) (*daemon, error) {
 	reg := registry.New()
 	if err := capabilities.RegisterAll(reg, scopes); err != nil {
 		return nil, fmt.Errorf("register capabilities: %w", err)
+	}
+	templates, err := jobs.RegisterTemplates(reg, scopes, jobs.DefaultTemplates())
+	if err != nil {
+		return nil, err
 	}
 	if err := capabilities.EnableAll(reg); err != nil {
 		return nil, fmt.Errorf("enable capabilities: %w", err)
@@ -434,6 +443,7 @@ func newDaemon(cfg config.Config, cfgPath string) (*daemon, error) {
 		Policy:            pol,
 		Audit:             aud,
 		Jobs:              d.jobs,
+		Templates:         templates,
 		Services:          d.svc,
 		Logger:            logger,
 		PairingKey:        keys.PairingKey(),
@@ -582,6 +592,9 @@ func (d *daemon) logStartup() {
 }
 
 func (d *daemon) close() {
+	if d.core != nil {
+		d.core.StopJobs(2 * time.Second)
+	}
 	if d.ctl != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = d.ctl.Shutdown(ctx)

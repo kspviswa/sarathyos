@@ -408,7 +408,7 @@ function renderPolicy(root) {
 }
 
 function renderJobs(root) {
-  const section = card("Local jobs", "job types are registered; runners for sdd/run land in Phase 4");
+  const section = card("Local jobs", "run executes typed templates; the sdd runner is not bound yet");
   if (state.jobs.length === 0) {
     section.body.appendChild(emptyState("No jobs on this node", "job.submit from the gateway will appear here."));
   } else {

@@ -449,7 +449,7 @@ func TestApplyApprovalResponsePersistsTheGrant(t *testing.T) {
 	}
 	// Feed back the suggested grant exactly as the gateway would relay it.
 	env := approvalResponse(t, d.SuggestedGrant)
-	g, err := f.pol.ApplyApprovalResponse(env, "boot-1")
+	g, err := f.pol.ApplyApprovalResponse(env, "boot-1", "")
 	if err != nil {
 		t.Fatalf("ApplyApprovalResponse: %v", err)
 	}
@@ -468,7 +468,7 @@ func TestApprovalDenyCreatesNoGrant(t *testing.T) {
 	env := approvalResponse(t, d.SuggestedGrant)
 	env.Decision = "deny"
 	env.Note = "not this time"
-	if _, err := f.pol.ApplyApprovalResponse(env, "boot-1"); err == nil {
+	if _, err := f.pol.ApplyApprovalResponse(env, "boot-1", ""); err == nil {
 		t.Fatal("a deny decision must not produce a grant")
 	}
 	if len(f.pol.Grants()) != 0 {

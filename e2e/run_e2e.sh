@@ -16,6 +16,8 @@
 #   7. reconnect              dropping the socket makes the node dial back in
 #   8. revoke                 the gateway can revoke; the node stops being trusted
 #   9. scctl                  `scctl status` works from inside the namespace
+#  10. run job                a typed template runs in the workspace, streams, and
+#                             lands in the ledger; bad submissions are refused
 #
 # Everything is torn down on exit: namespace processes, slirp4netns, the gateway
 # harness, and the scratch directories. No leaked pids, no leaked ports.
@@ -23,7 +25,7 @@
 # Usage:  ./run_e2e.sh [--keep] [--heartbeat SECONDS]
 #
 # Requirements: unshare, slirp4netns (or sudo for the veth fallback), nsenter,
-# Go toolchain, Python 3.11+ with the sarathy venv.
+# Go toolchain, git, Python 3.11+ with the sarathy venv.
 
 set -Eeuo pipefail
 
@@ -457,7 +459,7 @@ AUDIT_EOF
 
 # ------------------------------------------------------------------- 1. pair
 
-step "1/9  hello + pairing handshake"
+step "1/10 hello + pairing handshake"
 RES="$(ctl POST /wait '{"node":"e2e-node","expect":"paired","timeout_s":30}')"
 if [[ "$(jsonq "$RES" 'd.get("ok")')" == "True" ]]; then
   ok "node e2e-node paired (pair.request proof accepted, pair.confirm received)"
@@ -478,7 +480,7 @@ fi
 
 # -------------------------------------------------------------- 2. heartbeat
 
-step "2/9  heartbeat reaches the gateway registry"
+step "2/10 heartbeat reaches the gateway registry"
 RES="$(ctl POST /wait '{"node":"e2e-node","expect":"heartbeat","timeout_s":40}')"
 if [[ "$(jsonq "$RES" 'd.get("ok")')" == "True" ]]; then
   ok "last_seen advanced past the watchdog grace (node is alive, not stale)"
@@ -497,7 +499,7 @@ check "second heartbeat observed" "True" "$(jsonq "$RES" 'd.get("ok")')"
 
 # -------------------------------------------------------- 3. allowed tool call
 
-step "3/9  files.read on an allowed path"
+step "3/10 files.read on an allowed path"
 RES="$(ctl POST /call "{\"capability\":\"files.read\",\"arguments\":{\"path\":\"$SCOPE_DIR/allowed.txt\"},\"timeout_s\":15}")"
 RESULT="$(jsonq "$RES" 'd["result"]')"
 check "tool.result ok" "True" "$(jsonq "$RESULT" 'd.get("ok")')"
@@ -507,7 +509,7 @@ contains "returned the file's real content" "simulated standalone host" "$CONTEN
 
 # --------------------------------------------------------- 4. scope denial
 
-step "4/9  files.read outside every declared scope"
+step "4/10 files.read outside every declared scope"
 RES="$(ctl POST /call "{\"capability\":\"files.read\",\"arguments\":{\"path\":\"$OUTSIDE_DIR/secret.txt\"},\"timeout_s\":15}")"
 RESULT="$(jsonq "$RES" 'd["result"]')"
 check "tool.result ok" "False" "$(jsonq "$RESULT" 'd.get("ok")')"
@@ -520,7 +522,7 @@ fi
 
 # --------------------------------------------- 5. elevation: ask → grant → resume
 
-step "5/9  files.write (risk=ask, un-granted) → approval → grant → resume"
+step "5/10 files.write (risk=ask, un-granted) → approval → grant → resume"
 RES="$(ctl POST /call "{\"capability\":\"files.write\",\"arguments\":{\"path\":\"$SCOPE_DIR/needs-approval.txt\",\"content\":\"written after approval\"},\"timeout_s\":25}")"
 RESULT="$(jsonq "$RES" 'd["result"]')"
 check "the parked call resumed and succeeded" "True" "$(jsonq "$RESULT" 'd.get("ok")')"
@@ -554,7 +556,7 @@ contains "the gateway's auto-approver is labelled honestly" "e2e-auto-approve" \
 
 # ------------------------------------------- 6. the gateway cannot widen policy
 
-step "6/9  the gateway cannot widen the node's allowlist"
+step "6/10 the gateway cannot widen the node's allowlist"
 RES="$(ctl POST /call "{\"capability\":\"files.read\",\"arguments\":{\"path\":\"$OUTSIDE_DIR/secret.txt\"},\"timeout_s\":15}")"
 RESULT="$(jsonq "$RES" 'd["result"]')"
 check "still denied after an approval exists" "scope_violation" "$(jsonq "$RESULT" 'd.get("code")')"
@@ -564,7 +566,7 @@ check "an unregistered capability is refused" "not_found" "$(jsonq "$RESULT" 'd.
 
 # --------------------------------------------------------------- 7. reconnect
 
-step "7/9  reconnect after the socket drops"
+step "7/10 reconnect after the socket drops"
 BEFORE="$(nodes_field id)"
 ctl POST /reconnect '{"node":"e2e-node"}' >/dev/null
 RES="$(ctl POST /wait '{"node":"e2e-node","expect":"paired","timeout_s":30}')"
@@ -583,7 +585,7 @@ check "the reconnected node answers a tool call" "True" "$AGAIN"
 
 # ---------------------------------------------------------- 8. scctl in the ns
 
-step "8/9  scctl works on the headless node (inside the namespace)"
+step "8/10 scctl works on the headless node (inside the namespace)"
 OUT="$(ns_scctl status 2>&1 || true)"
 contains "scctl status reports the daemon" "e2e namespace node" "$OUT"
 contains "scctl status reports the gateway link" "gateway" "$OUT"
@@ -595,9 +597,43 @@ OUT="$(ns_scctl logs 20 2>&1 || true)"
 contains "scctl logs tails the local audit log" "needs_approval" "$OUT"
 contains "scctl logs shows the pairing handshake" "pair.confirm accepted" "$OUT"
 
-# ------------------------------------------------------------------ 9. revoke
+# ------------------------------------------------------------------ 9. run job
 
-step "9/9  the gateway revokes the node"
+step "9/10 a run job executes a typed template on the node"
+JOB_REPO="$SCOPE_DIR/repo"
+mkdir -p "$JOB_REPO"
+git init -q "$JOB_REPO"
+printf 'untracked\n' > "$JOB_REPO/e2e-untracked.txt"
+
+# submit_job <job-id> <workspace> <spec-json> — submit, then print the ledger's
+# view once the job is terminal (or after 15s, whatever it is by then).
+submit_job() {
+  local doc=""
+  ctl POST /submit "{\"job_id\":\"$1\",\"type\":\"run\",\"workspace\":\"$2\",\"spec\":$3}" >/dev/null
+  for _ in $(seq 1 75); do
+    doc="$(ctl GET "/job/$1")"
+    [[ "$(jsonq "$doc" '(d["job"] or {}).get("terminal", False)')" == "True" ]] && break
+    sleep 0.2
+  done
+  printf '%s' "$doc"
+}
+
+# Un-granted, so this also proves a job parks on approval and resumes after it.
+DOC="$(submit_job e2e-run-1 "$JOB_REPO" '{"template":"git.status"}')"
+check "the gateway ledger closed the job" "completed" "$(jsonq "$DOC" '(d["job"] or {}).get("state")')"
+contains "output streamed into the ledger" "e2e-untracked.txt" \
+  "$(jsonq "$DOC" '[e["payload"].get("data") for e in d["timeline"] if e["payload"].get("kind") == "stdout"]')"
+REF="$(jsonq "$DOC" '(d["job"]["artifacts"] or [{}])[0].get("content_ref", "")')"
+check "the artifact carries the real exit code" "0" \
+  "$(printf '%s' "${REF#*base64,}" | "$PYTHON_BIN" -c 'import base64,json,sys; print(json.loads(base64.b64decode(sys.stdin.read()) or "{}").get("exit_code"))')"
+DOC="$(submit_job e2e-run-2 "$OUTSIDE_DIR" '{"template":"git.status"}')"
+check "a workspace outside every scope is refused" "failed" "$(jsonq "$DOC" '(d["job"] or {}).get("state")')"
+DOC="$(submit_job e2e-run-3 "$JOB_REPO" '{"template":"shell","args":{"cmd":"id"}}')"
+contains "an unknown template is refused" "no run template" "$(jsonq "$DOC" '(d["job"] or {}).get("message")')"
+
+# ----------------------------------------------------------------- 10. revoke
+
+step "10/10 the gateway revokes the node"
 RES="$(ctl POST /revoke '{"node":"e2e-node"}')"
 check "revoke succeeded" "True" "$(jsonq "$RES" 'd.get("ok")')"
 check "node state" "revoked" "$(jsonq "$RES" 'd["node"]["state"]')"

@@ -69,8 +69,10 @@ type Options struct {
 	Policy     *allowlist.Engine
 	Audit      *audit.Log
 	Jobs       *jobs.Manager
-	Services   *svcproxy.Registry
-	Logger     *slog.Logger
+	// Templates is the node's `run` template set. Nil refuses every run job.
+	Templates *jobs.Templates
+	Services  *svcproxy.Registry
+	Logger    *slog.Logger
 	// SessionID identifies this daemon run for mode=session grants.
 	SessionID string
 	// PairingKey is the node's secret; only its sha256 proof ever goes on the wire.
@@ -112,6 +114,15 @@ type Core struct {
 	pendingAppr  map[string]pendingApproval
 	activeCalls  int
 	sessionCalls int
+	running      map[string]*runningJob
+
+	// Jobs outlive the socket that submitted them, so they hang off the daemon's
+	// lifetime rather than the inbound frame's context.
+	jobCtx  context.Context
+	jobStop context.CancelCauseFunc
+
+	outMu  sync.Mutex
+	outbox []outFrame
 }
 
 // pendingCall is a tool call parked while an approval is in flight.
@@ -122,6 +133,8 @@ type pendingCall struct {
 	JobID      string
 	RaisedAt   string
 	EnvelopeID string
+	// Run is set when the parked work is a run job rather than a tool call.
+	Run *runRequest
 }
 
 // pendingApproval tracks an approval.request the SC has sent.
@@ -171,7 +184,9 @@ func New(opts Options) (*Core, error) {
 		state:        StateDisconnected,
 		pendingCalls: map[string]pendingCall{},
 		pendingAppr:  map[string]pendingApproval{},
+		running:      map[string]*runningJob{},
 	}
+	c.jobCtx, c.jobStop = context.WithCancelCause(context.Background())
 	if opts.Paired {
 		c.state = StateReady
 		c.pairedAt = c.now().UTC().Format(TimeLayout)
@@ -242,9 +257,18 @@ func (c *Core) NoteDisconnected(reason string) {
 	// reconnect fail its own hello, so one dropped socket stranded the node
 	// until the daemon was restarted.
 	c.lastError = reason
+	parked := c.pendingCalls
 	c.pendingCalls = map[string]pendingCall{}
 	c.pendingAppr = map[string]pendingApproval{}
 	c.mu.Unlock()
+	for _, call := range parked {
+		if call.Run != nil {
+			// Its approval can no longer be answered, so without this the job
+			// would sit in `submitted` forever.
+			c.endJob(call.Run.JobID, jobs.StateFailed,
+				"the gateway link dropped while this job was waiting for approval; submit it again")
+		}
+	}
 	c.record(audit.Entry{
 		Action: audit.ActionConnection, Outcome: audit.OutcomeBlocked, Detail: reason,
 	})
@@ -272,7 +296,11 @@ func (c *Core) OnConnected(ctx context.Context) error {
 	if !hasKey {
 		return c.StartPairing(ctx)
 	}
-	return c.sendCapabilityUpdate(ctx)
+	if err := c.sendCapabilityUpdate(ctx); err != nil {
+		return err
+	}
+	c.flushJobFrames(ctx)
+	return nil
 }
 
 // StartPairing sends pair.request. The gateway answers with pair.confirm, which
@@ -541,7 +569,8 @@ func (c *Core) handleToolCall(ctx context.Context, env protocol.Envelope) error 
 	// Unknown capability is answered before anything else: "no such capability"
 	// and "your arguments are wrong" are different answers, and only the first
 	// is true here.
-	if _, known := c.reg.Get(p.Capability); !known {
+	declared, known := c.reg.Get(p.Capability)
+	if !known {
 		c.record(audit.Entry{
 			Action: audit.ActionDeny, Outcome: audit.OutcomeBlocked,
 			Capability: p.Capability, CallID: p.CallID,
@@ -550,6 +579,18 @@ func (c *Core) handleToolCall(ctx context.Context, env protocol.Envelope) error 
 		return c.sendToolResult(ctx, env.ID, p.CallID, false, nil,
 			fmt.Sprintf("capability %q is not registered on this node", p.Capability),
 			protocol.CodeNotFound)
+	}
+
+	// Job capabilities have a lifecycle a tool.result cannot express. Refused
+	// before policy runs, so a mistaken call cannot spend a one-shot grant.
+	if declared.Kind == registry.KindJob {
+		reason := fmt.Sprintf("%s is a job template; submit it with job.submit", p.Capability)
+		c.record(audit.Entry{
+			Action: audit.ActionCapability, Outcome: audit.OutcomeBlocked,
+			Capability: p.Capability, CallID: p.CallID, Detail: reason,
+		})
+		return c.sendToolResult(ctx, env.ID, p.CallID, false, nil, reason,
+			protocol.CodeInvalidArguments)
 	}
 
 	// Argument schema next: an unrecognised argument is a protocol error, and
@@ -579,7 +620,7 @@ func (c *Core) handleToolCall(ctx context.Context, env protocol.Envelope) error 
 		return c.invokeAdapter(ctx, env, p, decision)
 
 	case allowlist.CodeNeedsApproval:
-		return c.raiseApproval(ctx, env, p, decision)
+		return c.raiseApproval(ctx, env.ID, p, decision, nil)
 
 	default:
 		c.record(audit.Entry{
@@ -665,31 +706,38 @@ func (c *Core) invokeAdapter(
 // The gateway receives the needs_approval and forwards it if it likes; it cannot
 // answer it. Only an approval.response correlated to this request resumes the
 // call, and only the SC persists the grant.
+//
+// run is non-nil when the parked work is a run job; p then describes the
+// template capability and carries the job id as its call id.
 func (c *Core) raiseApproval(
-	ctx context.Context, env protocol.Envelope,
-	p protocol.ToolCallPayload, decision allowlist.Decision,
+	ctx context.Context, envID string,
+	p protocol.ToolCallPayload, decision allowlist.Decision, run *runRequest,
 ) error {
 	approvalID := "appr-" + protocol.RandomToken(8)
 	scope := decision.Scope
 	callID := p.CallID
+	jobID := req2job(p.Arguments)
+	if run != nil {
+		jobID = run.JobID
+	}
 
 	c.mu.Lock()
 	c.pendingCalls[approvalID] = pendingCall{
 		Capability: p.Capability,
 		Arguments:  p.Arguments,
 		Scope:      scope,
-		JobID:      req2job(p.Arguments),
+		JobID:      jobID,
 		RaisedAt:   c.now().UTC().Format(TimeLayout),
-		EnvelopeID: env.ID,
+		EnvelopeID: envID,
+		Run:        run,
 	}
 	c.mu.Unlock()
 
 	scopeCopy := scope
 	callCopy := callID
 	var jobCopy *string
-	if j := req2job(p.Arguments); j != "" {
-		jc := j
-		jobCopy = &jc
+	if jobID != "" {
+		jobCopy = &jobID
 	}
 	if err := c.send(ctx, protocol.TypeApprovalRequest, protocol.NewID(),
 		protocol.ApprovalRequestPayload{
@@ -715,17 +763,17 @@ func (c *Core) raiseApproval(
 	c.mu.Lock()
 	c.pendingAppr[approvalID] = pendingApproval{
 		ID: approvalID, Capability: p.Capability, Scope: scope,
-		CallID: callID, JobID: req2job(p.Arguments),
+		CallID: callID, JobID: jobID,
 		RaisedAt: c.now().UTC().Format(TimeLayout),
 	}
 	c.mu.Unlock()
 
 	c.record(audit.Entry{
 		Action: audit.ActionNeedsApprove, Outcome: audit.OutcomeBlocked,
-		Capability: p.Capability, Scope: scope, CallID: callID,
+		Capability: p.Capability, Scope: scope, CallID: callID, JobID: jobID,
 		Detail: fmt.Sprintf("%s (approval %s raised)", decision.Reason, approvalID),
 	})
-	return c.sendToolResult(ctx, env.ID, p.CallID, false, nil, decision.Reason,
+	return c.sendToolResult(ctx, envID, p.CallID, false, nil, decision.Reason,
 		protocol.CodeNeedsApproval)
 }
 
@@ -765,11 +813,14 @@ func (c *Core) handleApprovalResponse(ctx context.Context, env protocol.Envelope
 		if !parked {
 			return nil
 		}
+		if call.Run != nil {
+			c.endJob(call.Run.JobID, jobs.StateFailed, reason)
+		}
 		return c.sendToolResult(ctx, call.EnvelopeID, appr.CallID, false, nil, reason,
 			protocol.CodeDenied)
 	}
 
-	grant, err := c.pol.ApplyApprovalResponse(p, c.opts.SessionID)
+	grant, err := c.pol.ApplyApprovalResponse(p, c.opts.SessionID, appr.JobID)
 	if err != nil {
 		c.finishApproval(p.ID)
 		c.record(audit.Entry{
@@ -778,6 +829,9 @@ func (c *Core) handleApprovalResponse(ctx context.Context, env protocol.Envelope
 		})
 		if !parked {
 			return err
+		}
+		if call.Run != nil {
+			c.endJob(call.Run.JobID, jobs.StateFailed, err.Error())
 		}
 		return c.sendToolResult(ctx, call.EnvelopeID, appr.CallID, false, nil, err.Error(),
 			protocol.CodeDenied)
@@ -796,6 +850,9 @@ func (c *Core) handleApprovalResponse(ctx context.Context, env protocol.Envelope
 		return nil
 	}
 	c.finishApproval(p.ID)
+	if call.Run != nil {
+		return c.admitRun(ctx, call.EnvelopeID, *call.Run)
+	}
 
 	// Resume: re-enter the exact same path as a fresh call, so the retry goes
 	// through policy again rather than trusting the grant blindly. If the
@@ -842,64 +899,6 @@ func sessionCredential(p protocol.PairConfirmPayload) string {
 		return *p.Code
 	}
 	return ""
-}
-
-// handleJobSubmit records a job locally. Execution is Phase 4; this build
-// reports the job as submitted and says plainly that no runner is bound.
-func (c *Core) handleJobSubmit(ctx context.Context, env protocol.Envelope) error {
-	var p struct {
-		JobID     string `json:"job_id"`
-		Type      string `json:"type"`
-		Workspace string `json:"workspace"`
-		Node      string `json:"node"`
-	}
-	if err := json.Unmarshal(env.Payload, &p); err != nil {
-		return c.sendToolResult(ctx, env.ID, "job-submit", false, nil, err.Error(),
-			protocol.CodeInvalidArguments)
-	}
-	job, err := c.jb.Submit(p.JobID, p.Type, p.Workspace)
-	if err != nil {
-		c.record(audit.Entry{
-			Action: audit.ActionJobEvent, Outcome: audit.OutcomeBlocked,
-			JobID: p.JobID, Detail: err.Error(),
-		})
-		return c.sendToolResult(ctx, env.ID, p.JobID, false, nil, err.Error(),
-			protocol.CodeInvalidArguments)
-	}
-	c.record(audit.Entry{
-		Action: audit.ActionJobEvent, Outcome: audit.OutcomeOK, JobID: job.ID,
-		Detail: "job submitted (" + job.Type + "); " + job.Runner,
-	})
-	_ = c.send(ctx, protocol.TypeJobStatus, protocol.NewID(), map[string]any{
-		"job_id": job.ID, "state": job.State, "progress": fraction(job.Progress),
-		"message": job.Runner,
-	})
-	return c.sendToolResult(ctx, env.ID, job.ID, true, job.Document(), "", "")
-}
-
-// handleJobCancel cancels a local job.
-func (c *Core) handleJobCancel(ctx context.Context, env protocol.Envelope) error {
-	var p struct {
-		JobID string `json:"job_id"`
-	}
-	if err := json.Unmarshal(env.Payload, &p); err != nil {
-		return c.sendToolResult(ctx, env.ID, p.JobID, false, nil, err.Error(),
-			protocol.CodeInvalidArguments)
-	}
-	job, err := c.jb.Advance(p.JobID, jobs.StateCanceled, -1, "canceled by gateway")
-	if err != nil {
-		return c.sendToolResult(ctx, env.ID, p.JobID, false, nil, err.Error(),
-			protocol.CodeNotFound)
-	}
-	c.record(audit.Entry{
-		Action: audit.ActionJobEvent, Outcome: audit.OutcomeOK, JobID: job.ID,
-		Detail: "job canceled",
-	})
-	_ = c.send(ctx, protocol.TypeJobStatus, protocol.NewID(), map[string]any{
-		"job_id": job.ID, "state": job.State, "progress": fraction(job.Progress),
-		"message": job.Message,
-	})
-	return c.sendToolResult(ctx, env.ID, job.ID, true, job.Document(), "", "")
 }
 
 // handleSvcRegister exposes or records a node-local service.

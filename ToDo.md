@@ -6,6 +6,7 @@ criteria are unmet.
 
 Last verified state: **2026-12-26**, `go test ./...` green in all 13 packages,
 `e2e/run_e2e.sh` 45 checks / 0 failures against the vendored gateway fixture.
+T1 adds 6 checks (51); that run is still owed on Linux, see T1.
 
 ---
 
@@ -19,7 +20,7 @@ Last verified state: **2026-12-26**, `go test ./...` green in all 13 packages,
 | Policy | per-capability allowlist with scopes, grants (one/session/task/time/perpetual), `needs_approval` → `approval.request` → resume after grant | `sc/internal/allowlist`, `core.handleToolCall` |
 | Capabilities | `files.read` (64KiB cap), `files.write`, `sys.info` | `sc/internal/capabilities` |
 | Audit | append-only JSONL, deny and grant events included | `sc/internal/audit` |
-| Jobs | manager, A2A state machine, closed type set; `sdd` and `run` have **no runner bound** | `sc/internal/jobs`, `core.handleJobSubmit` |
+| Jobs | manager, A2A state machine, closed type set; `run` executes typed templates, `sdd` has **no runner bound** | `sc/internal/jobs`, `core.handleJobSubmit` |
 | Services | descriptor registry, expose/unexpose, `ProxyPlan` builds the route; the round trip is **not** performed | `sc/internal/svcproxy`, `core.handleSvcProxy` |
 | Local surface | loopback-only HTTP control API, `scctl` client, embedded web shell | `sc/internal/control`, `sc/ui`, `sc/cmd/scctl` |
 | Gateway half | vendored copy for e2e only | `e2e/gateway` |
@@ -30,6 +31,9 @@ view, Telegram delivery.
 ---
 
 ## T1 — `run` job templates (Phase 4)
+
+**Status.** Implemented, and checked on macOS against the vendored gateway without a
+namespace. Not done until `e2e/run_e2e.sh` passes on Linux with 51 checks.
 
 **Why.** `jobs.RunnerBound` returns false for `run`, and `core.handleJobSubmit`
 records the job and says plainly that no runner is bound. This is the smallest

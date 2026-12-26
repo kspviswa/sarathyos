@@ -43,7 +43,7 @@ Nothing is done until all three pass:
 
 ```bash
 cd sc && gofmt -l . && go vet ./... && go test ./...
-PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh     # 45 checks, 0 failures
+PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh     # 51 checks, 0 failures
 ```
 
 Plus a test for the new behaviour. Tests state what breaks if the code is wrong,
