@@ -6,12 +6,13 @@
  */
 
 export const API_BASE = "./api";
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 const state = {
   snapshot: null,
-  capabilities: [],
-  allowlist: [],
+  tools: [],
+  workspaces: [],
+  toolErrors: [],
   grants: [],
   jobs: [],
   logs: [],
@@ -54,9 +55,10 @@ function pushError(message) {
 
 const SCREENS = [
   { id: "status", label: "Status", blurb: "daemon health, gateway link, last heartbeat" },
-  { id: "capabilities", label: "Capabilities", blurb: "registered surface, state and risk class" },
-  { id: "policy", label: "Allowlist & Grants", blurb: "what this node will accept, and under which grant" },
-  { id: "jobs", label: "Jobs", blurb: "local job table and A2A state" },
+  { id: "approvals", label: "Approvals", blurb: "requests waiting for you" },
+  { id: "tools", label: "Tools", blurb: "what the gateway may use on this machine" },
+  { id: "grants", label: "Grants", blurb: "tools that run without asking" },
+  { id: "jobs", label: "Jobs", blurb: "commands run on this machine" },
   { id: "logs", label: "Logs", blurb: "append-only local audit log" },
 ];
 
@@ -100,7 +102,8 @@ function renderNav() {
     const btn = el("button", `nav-item${active ? " is-active" : ""}`);
     btn.type = "button";
     btn.dataset.screen = screen.id;
-    btn.appendChild(el("span", "nav-label", screen.label));
+    const waiting = screen.id === "approvals" ? state.approvals.length : 0;
+    btn.appendChild(el("span", "nav-label", waiting ? `${screen.label} (${waiting})` : screen.label));
     btn.appendChild(el("span", "nav-blurb", screen.blurb));
     btn.addEventListener("click", () => navigate(screen.id));
     nav.appendChild(btn);
@@ -172,6 +175,39 @@ function emptyState(title, detail) {
   return box;
 }
 
+/**
+ * What the owner is asked to approve comes from the gateway. Control characters
+ * and text-direction marks could make it read as something else, so show them.
+ */
+function plain(value) {
+  return String(value).replace(/[\p{Cc}\p{Cf}]/gu, "\uFFFD");
+}
+
+/** Perform one change, then show the daemon's new state. */
+async function change(path, body, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await api(path, { method: "POST", body: JSON.stringify(body) });
+  } catch (err) {
+    pushError(err.message);
+    if (btn) btn.disabled = false;
+  }
+  await refresh();
+}
+
+function button(label, onClick, danger) {
+  const btn = el("button", `btn${danger ? " btn-danger" : ""}`, label);
+  btn.type = "button";
+  btn.addEventListener("click", () => onClick(btn));
+  return btn;
+}
+
+function buttons(...list) {
+  const box = el("div", "actions");
+  for (const b of list) box.appendChild(b);
+  return box;
+}
+
 /** Grant state as the daemon reports it; never guessed from the wire document. */
 function grantState(g) {
   return g.state || (g.revoked ? "revoked" : "unknown");
@@ -204,7 +240,7 @@ function stateTone(stateName) {
 
 function linkTone(stateName) {
   if (stateName === "ready") return "ok";
-  if (stateName === "pairing" || stateName === "connecting") return "warn";
+  if (stateName === "unpaired" || stateName === "disconnected") return "warn";
   return "bad";
 }
 
@@ -231,11 +267,9 @@ function renderStatus(root) {
   const link = card("Gateway link", "the node dials out; there is no inbound path to this machine");
   link.body.appendChild(kvGrid([
     ["Gateway URL", s.gateway_url],
-    ["Protocol", `envelope v1 · registry v${(state.snapshot && state.snapshot.protocol_version) || 1}`],
+    ["Protocol", `v${s.protocol_version}`],
     ["Node id", s.node],
-    ["Session", s.session_id],
-    ["Paired at", s.paired_at],
-    ["Capabilities hash", s.capabilities_hash],
+    ["Tools on", s.tools_on],
     ["Last heartbeat", s.last_heartbeat],
     ["Last frame in", s.last_recv],
     ["Last frame out", s.last_send],
@@ -243,195 +277,120 @@ function renderStatus(root) {
     ["Active calls", s.active_calls],
     ["Last error", s.last_error || "none"],
   ]));
+  if (!s.paired) {
+    link.body.appendChild(el("p", "hint", "Not paired with a gateway. Run 'sc pair --gateway <address>' in a terminal."));
+  }
   root.appendChild(link);
 
   const policy = card("Policy", "enforced here, on the node — the gateway cannot widen it");
   const pol = s.policy || {};
   policy.body.appendChild(kvGrid([
-    ["Allowlist rows", pol.allowlist],
+    ["Tools turned on", pol.allowlist],
     ["Grants total", pol.grants],
     ["Grants active", pol.grants_active],
     ["Grants revoked", pol.grants_revoked],
     ["Grants expired", pol.grants_expired],
-    ["Policy source", pol.source || "unknown"],
   ]));
   root.appendChild(policy);
 
-  const appr = card("Pending approvals", "elevation requests waiting on Viswa");
-  if (state.approvals.length === 0) {
-    appr.body.appendChild(emptyState("No pending approvals", "Nothing is blocked waiting on a decision."));
-  } else {
-    appr.body.appendChild(table(
-      ["Approval", "Capability", "Scope", "Raised"],
-      state.approvals.map((a) => [a.id, a.capability, a.scope, a.raised_at]),
-    ));
-  }
-  root.appendChild(appr);
-
-  const svc = card("Node-local services", "declared in config.yaml; only these can be exposed");
+  const svc = card("Node-local services", "declared in config.yaml; shown here only, not offered to the gateway");
   if (state.services.length === 0) {
     svc.body.appendChild(emptyState("No services declared", "Add services: to config.yaml, then restart the daemon."));
   } else {
     svc.body.appendChild(table(
-      ["Service", "Type", "Port", "Exposed", "Listening"],
-      state.services.map((d) => [
-        d.name,
-        d.type,
-        d.port,
-        badge(d.registered ? "exposed" : "declared", d.registered ? "ok" : "neutral"),
-        badge(d.running ? "up" : "down", d.running ? "ok" : "bad"),
-      ]),
+      ["Service", "Type", "Port"],
+      state.services.map((d) => [d.name, d.type, d.port]),
     ));
-    svc.body.appendChild(el("p", "hint",
-      "Declared services are the only ones the gateway can ever advertise \u2014 a node does not let the gateway invent a local port."));
   }
   root.appendChild(svc);
 }
 
-function renderCapabilities(root) {
-  const section = card(
-    "Capability surface",
-    "every registered capability; nothing outside this list can execute on this node",
-  );
-  if (state.capabilities.length === 0) {
-    section.body.appendChild(emptyState("No capabilities registered", "The daemon should register its compiled-in set at startup."));
+const EIGHT_HOURS = 8 * 60 * 60;
+
+function renderApprovals(root) {
+  const section = card("Waiting for you", "nothing here runs until you decide; the gateway cannot answer for you");
+  if (state.approvals.length === 0) {
+    section.body.appendChild(emptyState("Nothing is waiting", "Requests that need your consent appear here."));
   } else {
-    const rows = state.capabilities.map((c) => {
-      const row = el("tr");
-      const nameCell = el("td");
-      nameCell.appendChild(el("div", "cap-name", c.name));
-      nameCell.appendChild(el("div", "cap-desc", c.description || c.title || ""));
-      row.appendChild(nameCell);
-      row.appendChild(el("td", null, c.version));
-      row.appendChild(el("td", null, c.kind));
-      const riskCell = el("td");
-      riskCell.appendChild(badge(c.risk, riskTone(c.risk)));
-      row.appendChild(riskCell);
-      const stateCell = el("td");
-      stateCell.appendChild(badge(c.state, stateTone(c.state)));
-      row.appendChild(stateCell);
-      row.appendChild(el("td", "mono", (c.scopes || []).join(", ") || "no scopes"));
-      return row;
+    const rows = state.approvals.map((a) => {
+      const what = el("div");
+      what.appendChild(el("div", "cap-name", a.tool));
+      const detail = (a.command || []).length
+        ? a.command.map((part) => JSON.stringify(part)).join(" ")
+        : JSON.stringify(a.arguments || {}, null, 2);
+      what.appendChild(el("pre", "request", plain(detail.replace(/\n/g, "\u2028")).replace(/\u2028/g, "\n")));
+      const decide = (body) => (btn) => change("approvals/decide", { id: a.id, ...body }, btn);
+      return [what, a.workspace, new Date(a.expires_at).toLocaleTimeString(), buttons(
+        button("Approve once", decide({ approve: true })),
+        button("Approve for 8 hours", decide({ approve: true, for_seconds: EIGHT_HOURS })),
+        button("Always approve", decide({ approve: true, always: true })),
+        button("Deny", decide({ approve: false }), true),
+      )];
     });
-    const t = table(["Capability", "Version", "Kind", "Risk", "State", "Scopes"], rows);
-    section.body.appendChild(t);
+    section.body.appendChild(table(["Request", "Workspace", "Expires", ""], rows));
+    section.body.appendChild(el("p", "hint",
+      "\"Approve for 8 hours\" and \"Always approve\" also allow later requests for the same tool and workspace, whatever their input."));
   }
   root.appendChild(section);
-
-  const legend = card("Risk classes", "spec section 6.1 — set by the capability, not by configuration");
-  const list = el("ul", "legend");
-  for (const [name, tone, detail] of [
-    ["auto", "ok", "read-only and safe; allowed when allowlisted and in scope"],
-    ["ask", "warn", "effect on the world; requires a grant or an approval"],
-    ["deny", "bad", "never allowed, regardless of any grant"],
-  ]) {
-    const item = el("li", "legend-item");
-    item.appendChild(badge(name, tone));
-    item.appendChild(el("span", "legend-text", detail));
-    list.appendChild(item);
-  }
-  legend.body.appendChild(list);
-  root.appendChild(legend);
 }
 
-function renderPolicy(root) {
-  const allow = card("Allowlist", "per-capability scopes; narrowing only — a row cannot widen a capability");
-  if (state.allowlist.length === 0) {
-    allow.body.appendChild(emptyState(
-      "Allowlist is empty",
-      "Nothing is allowed yet. Add rows with 'scctl allowlist add <capability> --scope <path>'.",
-    ));
-  } else {
-    const rows = state.allowlist.map((e) => {
-      const row = el("tr");
-      row.appendChild(el("td", "mono", e.capability));
-      row.appendChild(el("td", null, (e.scopes || []).join(", ") || "any"));
-      const en = el("td");
-      en.appendChild(badge(e.enabled ? "enabled" : "disabled", e.enabled ? "ok" : "neutral"));
-      row.appendChild(en);
-      row.appendChild(el("td", null, e.source));
-      row.appendChild(el("td", null, e.added_at || "—"));
-      return row;
-    });
-    allow.body.appendChild(table(["Capability", "Scopes", "State", "Source", "Added"], rows));
-  }
-  root.appendChild(allow);
+function renderTools(root) {
+  const section = card("Tools", "the gateway sees only tools that are on, and can run nothing else");
+  const rows = state.tools.map((t) => {
+    const name = el("div");
+    name.appendChild(el("div", "cap-name", t.name));
+    name.appendChild(el("div", "cap-desc", t.description || t.title || ""));
+    const status = t.installed ? badge(t.on ? "on" : "off", t.on ? "ok" : "neutral") : badge("not installed", "neutral");
+    let toggle = "";
+    if (t.on) toggle = button("Turn off", (btn) => change("tools", { name: t.name, on: false }, btn));
+    else if (t.installed) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
+    return [
+      name,
+      status,
+      badge(t.risk === "ask" ? "asks you" : "runs freely", riskTone(t.risk)),
+      t.needs_workspace ? t.workspaces.join(", ") : "none needed",
+      [t.software, t.software_version].filter(Boolean).join(" "),
+      toggle,
+    ];
+  });
+  section.body.appendChild(rows.length
+    ? table(["Tool", "State", "Consent", "Workspaces", "Software", ""], rows)
+    : emptyState("No tools", "The client registered nothing. See its log."));
+  section.body.appendChild(el("p", "hint",
+    `Turning a tool on here opens it in every workspace (${state.workspaces.join(", ") || "none configured"}). ` +
+    "To choose one, use 'sc tools on <tool> --workspace <name>'."));
+  for (const message of state.toolErrors) section.body.appendChild(el("p", "hint", `Left out: ${message}`));
+  root.appendChild(section);
+}
 
-  const grants = card("Grants", "capability-bound elevation; mode one | session | task | time | perpetual");
+function renderGrants(root) {
+  const section = card("Grants", "permissions you gave to run a tool without asking");
   if (state.grants.length === 0) {
-    grants.body.appendChild(emptyState(
-      "No grants yet",
-      "Un-granted 'ask' capabilities will raise an approval request instead of running.",
-    ));
+    section.body.appendChild(emptyState("No grants", "Tools that need consent ask every time."));
   } else {
-    // The daemon states each grant's local state (active / spent / expired /
-    // revoked). The UI does not infer it: a spent one-shot and a live perpetual
-    // grant look identical in the wire document, and guessing "active" for both
-    // is how an operator ends up trusting an elevation that no longer exists.
-    const rows = state.grants.map((g) => {
-      const row = el("tr");
-      row.appendChild(el("td", "mono", g.id));
-      row.appendChild(el("td", "mono", g.capability));
-      row.appendChild(el("td", null, g.mode));
-      row.appendChild(el("td", "mono", g.scope || "any"));
-      const st = el("td");
-      st.appendChild(badge(grantState(g), grantTone(g)));
-      row.appendChild(st);
-      row.appendChild(el("td", null, g.source || "policy"));
-      const act = el("td");
-      if (g.state !== "revoked") {
-        const btn = el("button", "btn btn-danger", "revoke");
-        btn.type = "button";
-        btn.dataset.grant = g.id;
-        act.appendChild(btn);
-      } else {
-        act.textContent = "—";
-      }
-      row.appendChild(act);
-      return row;
-    });
-    grants.body.appendChild(table(["Grant", "Capability", "Mode", "Scope", "State", "Source", ""], rows));
-    grants.body.addEventListener("click", async (ev) => {
-      const btn = ev.target.closest("button[data-grant]");
-      if (!btn) return;
-      btn.disabled = true;
-      try {
-        await api("grants/revoke", { method: "POST", body: JSON.stringify({ id: btn.dataset.grant }) });
-        await refresh();
-      } catch (err) {
-        pushError(err.message);
-        btn.disabled = false;
-      }
-    });
+    // The daemon states each grant's local state. The UI does not infer it:
+    // guessing "active" is how someone trusts a permission that no longer exists.
+    section.body.appendChild(table(["Tool", "Workspace", "State", "Expires", ""], state.grants.map((g) => [
+      g.tool,
+      g.workspace,
+      badge(grantState(g), grantTone(g)),
+      g.expires || "never",
+      grantState(g) === "active"
+        ? button("Revoke", (btn) => change("grants/revoke", { id: g.id }, btn), true)
+        : "",
+    ])));
   }
-  root.appendChild(grants);
+  root.appendChild(section);
 }
 
 function renderJobs(root) {
-  const section = card("Local jobs", "run executes typed templates; the sdd runner is not bound yet");
+  const section = card("Jobs", "fixed commands the gateway started, newest first");
   if (state.jobs.length === 0) {
-    section.body.appendChild(emptyState("No jobs on this node", "job.submit from the gateway will appear here."));
+    section.body.appendChild(emptyState("No jobs on this node", "Commands started by the gateway appear here."));
   } else {
-    const rows = state.jobs.map((j) => {
-      const row = el("tr");
-      row.appendChild(el("td", "mono", j.id));
-      row.appendChild(el("td", null, j.type));
-      const st = el("td");
-      st.appendChild(badge(j.state, stateTone(j.state)));
-      row.appendChild(st);
-      const bar = el("td");
-      const track = el("div", "progress");
-      const fill = el("div", "progress-fill");
-      fill.style.width = `${Math.max(0, Math.min(100, j.progress || 0))}%`;
-      track.appendChild(fill);
-      bar.appendChild(track);
-      row.appendChild(bar);
-      row.appendChild(el("td", null, j.progress || 0));
-      row.appendChild(el("td", "mono", j.workspace || "—"));
-      row.appendChild(el("td", null, j.message || "—"));
-      return row;
-    });
-    section.body.appendChild(table(["Job", "Type", "State", "Progress", "%", "Workspace", "Message"], rows));
+    section.body.appendChild(table(["Job", "Tool", "State", "Workspace", "Message"], state.jobs.map((j) => [
+      j.id, j.tool, badge(j.state, stateTone(j.state)), j.workspace, j.message,
+    ])));
   }
   root.appendChild(section);
 }
@@ -462,11 +421,14 @@ function renderMain() {
   const root = document.getElementById("content");
   root.innerHTML = "";
   switch (state.screen) {
-    case "capabilities":
-      renderCapabilities(root);
+    case "approvals":
+      renderApprovals(root);
       break;
-    case "policy":
-      renderPolicy(root);
+    case "tools":
+      renderTools(root);
+      break;
+    case "grants":
+      renderGrants(root);
       break;
     case "jobs":
       renderJobs(root);
@@ -483,11 +445,30 @@ function renderMain() {
 
 /* ------------------------------------------------------------------ data load */
 
+/** What the current screen shows, so an unchanged screen is left alone. */
+function shown() {
+  const { approvals, tools, workspaces, toolErrors, grants, jobs, logs, services, snapshot } = state;
+  const data = {
+    approvals: [approvals],
+    tools: [tools, workspaces, toolErrors],
+    grants: [grants],
+    jobs: [jobs],
+    logs: [logs],
+    status: [snapshot, services],
+  };
+  return JSON.stringify([state.screen, approvals.length, data[state.screen]]);
+}
+
+let drawn = "";
+
 async function refresh() {
   const jobs = [
     api("status").then((d) => (state.snapshot = d)).catch((e) => pushError(e.message)),
-    api("capabilities").then((d) => (state.capabilities = d.capabilities || [])).catch((e) => pushError(e.message)),
-    api("allowlist").then((d) => (state.allowlist = d.allowlist || [])).catch((e) => pushError(e.message)),
+    api("tools").then((d) => {
+      state.tools = d.tools || [];
+      state.workspaces = d.workspaces || [];
+      state.toolErrors = d.errors || [];
+    }).catch((e) => pushError(e.message)),
     api("grants").then((d) => (state.grants = d.grants || [])).catch((e) => pushError(e.message)),
     api("jobs").then((d) => (state.jobs = d.jobs || [])).catch((e) => pushError(e.message)),
     api("logs?limit=200").then((d) => (state.logs = d.entries || [])).catch((e) => pushError(e.message)),
@@ -495,8 +476,13 @@ async function refresh() {
     api("approvals").then((d) => (state.approvals = d.approvals || [])).catch((e) => pushError(e.message)),
   ];
   await Promise.all(jobs);
-  renderNav();
-  renderMain();
+  // Redrawing replaces every button. Doing it on each poll would swallow a click
+  // that lands at that moment and drop keyboard focus.
+  if (shown() !== drawn) {
+    drawn = shown();
+    renderNav();
+    renderMain();
+  }
 }
 
 /* ---------------------------------------------------------------------- start */
@@ -505,6 +491,7 @@ function boot() {
   document.getElementById("shell-version").textContent = `sc shell ${VERSION}`;
   window.addEventListener("hashchange", () => {
     state.screen = screenFromHash();
+    drawn = shown();
     renderNav();
     renderMain();
   });

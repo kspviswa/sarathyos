@@ -213,46 +213,104 @@ func builtin(t *testing.T, name string) Template {
 	return Template{}
 }
 
-func TestShippedTemplatesRegisterAndNeedAGrant(t *testing.T) {
+// allFound pretends every program is installed, so these tests do not depend on
+// the machine they run on.
+func allFound() map[string]Found {
+	out := map[string]Found{}
+	for _, sw := range KnownSoftware {
+		out[sw.Program] = Found{Name: sw.Name, Path: "/usr/bin/" + sw.Program, Version: "1.2.3"}
+	}
+	return out
+}
+
+func registerAll(t *testing.T, found map[string]Found) *registry.Registry {
+	t.Helper()
 	reg := registry.New()
-	set, err := RegisterTemplates(reg, []string{"/ws"}, DefaultTemplates())
-	if err != nil {
-		t.Fatal(err)
+	if _, errs := RegisterTemplates(reg, []string{"/ws"}, DefaultTemplates(), found); len(errs) > 0 {
+		t.Fatal(errs)
 	}
-	if got := strings.Join(set.Names(), " "); got != "git.diff git.status pytest.path" {
-		t.Fatalf("templates = %s", got)
-	}
-	for _, name := range set.Names() {
-		c, ok := reg.Get(CapabilityPrefix + name)
-		if !ok || c.Kind != registry.KindJob || c.Risk != registry.RiskAsk {
-			t.Errorf("%s registered as %+v; each can execute repository-controlled code, so none may be auto", name, c)
+	return reg
+}
+
+func TestToolsThatRunInAWorkspaceAlwaysAsk(t *testing.T) {
+	for _, c := range registerAll(t, allFound()).List() {
+		if c.NeedsWorkspace && c.Risk != registry.RiskAsk {
+			t.Errorf("%s is %s; repository-controlled code can run there", c.Name, c.Risk)
+		}
+		if c.State != registry.StateEnabled || c.Provider == "" {
+			t.Errorf("%s: installed but not usable: %+v", c.Name, c)
 		}
 	}
 }
 
+func TestMissingSoftwareLeavesItsToolsUnusable(t *testing.T) {
+	found := allFound()
+	delete(found, "xcodebuild")
+	reg := registerAll(t, found)
+	if c, ok := reg.Get("xcode.build"); !ok || c.State == registry.StateEnabled {
+		t.Errorf("xcode.build without Xcode: %+v", c)
+	}
+	if c, _ := reg.Get("git.status"); c.State != registry.StateEnabled {
+		t.Errorf("git.status is affected by missing Xcode")
+	}
+}
+
+// macOS ships a git and an xcodebuild that only print an error until the tools
+// are installed.
+func TestAProgramThatCannotReportItsVersionIsNotFound(t *testing.T) {
+	good := fakeBinary(t, "echo tool version 4.5.6")
+	bad := fakeBinary(t, "echo please install me >&2; exit 1")
+	found := Detect(context.Background(), []Software{
+		{Name: "good", Program: good, args: []string{"--version"}},
+		{Name: "bad", Program: bad, args: []string{"--version"}},
+		{Name: "gone", Program: "/no/such/program", args: []string{"--version"}},
+	})
+	if len(found) != 1 || found[good].Version != "4.5.6" {
+		t.Fatalf("found = %+v", found)
+	}
+}
+
 func TestArgumentSchemasRefuseOptionAndPathspecInjection(t *testing.T) {
-	reg := registry.New()
-	if _, err := RegisterTemplates(reg, []string{"/ws"}, DefaultTemplates()); err != nil {
+	reg := registerAll(t, allFound())
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+		ok   bool
+	}{
+		{"git.status", nil, true},
+		{"git.status", map[string]any{"cmd": "id"}, false},
+		{"git.diff", map[string]any{"staged": true, "path": "src/a b.go"}, true},
+		{"git.diff", map[string]any{"path": "--output=/tmp/x"}, false},
+		{"git.diff", map[string]any{"path": ":(top)secrets"}, false},
+		{"git.diff", map[string]any{"path": "/etc/passwd"}, false},
+		{"git.log", map[string]any{"count": float64(10)}, true},
+		{"git.log", map[string]any{"count": 1e9}, false},
+		{"pytest.path", nil, false},
+		{"pytest.path", map[string]any{"path": "-pevil"}, false},
+		{"pytest.path", map[string]any{"path": "tests"}, true},
+		{"xcode.build", map[string]any{"scheme": "App", "simulator": "iPhone 17"}, true},
+		{"xcode.build", map[string]any{"scheme": "-exec", "simulator": "iPhone 17"}, false},
+		{"xcode.build", map[string]any{"scheme": "App", "simulator": "x,OS=1"}, false},
+		{"docker.logs", map[string]any{"container": "web", "lines": float64(5)}, true},
+		{"docker.logs", map[string]any{"container": "--help", "lines": float64(5)}, false},
+		{"service.status", map[string]any{"service": "nginx.service"}, true},
+		{"service.status", map[string]any{"service": "a b"}, false},
+	} {
+		if err := reg.ValidateArgs(tc.tool, tc.args); (err == nil) != tc.ok {
+			t.Errorf("%s %v: err = %v, want ok=%v", tc.tool, tc.args, err, tc.ok)
+		}
+	}
+}
+
+func TestXcodeCommandLine(t *testing.T) {
+	cmd, err := builtin(t, "xcode.test").Build("/ws", "/ws",
+		map[string]any{"scheme": "My App", "simulator": "iPhone 17", "project": "App.xcodeproj"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		capability string
-		args       map[string]any
-		ok         bool
-	}{
-		{"run.git.status", nil, true},
-		{"run.git.status", map[string]any{"cmd": "id"}, false},
-		{"run.git.diff", map[string]any{"staged": true, "path": "src/a b.go"}, true},
-		{"run.git.diff", map[string]any{"path": "--output=/tmp/x"}, false},
-		{"run.git.diff", map[string]any{"path": ":(top)secrets"}, false},
-		{"run.git.diff", map[string]any{"path": "/etc/passwd"}, false},
-		{"run.pytest.path", nil, false},
-		{"run.pytest.path", map[string]any{"path": "-pevil"}, false},
-		{"run.pytest.path", map[string]any{"path": "tests"}, true},
-	} {
-		if err := reg.ValidateArgs(tc.capability, tc.args); (err == nil) != tc.ok {
-			t.Errorf("%s %v: err = %v, want ok=%v", tc.capability, tc.args, err, tc.ok)
-		}
+	want := "xcodebuild|test|-project|./App.xcodeproj|-scheme|My App|-destination|platform=iOS Simulator,name=iPhone 17"
+	if got := strings.Join(cmd.Argv, "|"); got != want {
+		t.Fatalf("argv = %s", got)
 	}
 }
 

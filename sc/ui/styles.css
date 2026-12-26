@@ -349,3 +349,17 @@ html, body {
   .log-line { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .log-detail { white-space: normal; }
 }
+
+/* One fixed column: side by side, the buttons move with the length of the request,
+   and a click meant for "once" can land on "always". */
+.actions { display: flex; flex-direction: column; gap: 6px; width: 170px; margin-left: auto; }
+.btn { white-space: nowrap; }
+
+.request {
+  margin: 6px 0 0;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}

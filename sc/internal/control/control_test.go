@@ -1,118 +1,63 @@
 package control
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
-	"time"
 
-	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/audit"
+	"sarathyos/sc/internal/core"
 )
 
-// fakeBackend is a minimal Backend so the surface can be tested without a daemon.
+// fakeBackend records changes so the surface can be tested without a daemon.
 type fakeBackend struct {
-	snap     map[string]any
-	caps     []map[string]any
-	entries  []allowlist.Entry
-	grants   []allowlist.Grant
-	views    []map[string]any
-	jobs     []map[string]any
-	services []map[string]any
-	approvs  []map[string]any
-	logs     []audit.Entry
-	paired   bool
-	started  bool
+	changes []string
+	source  string
+	logs    []audit.Entry
 }
 
-func (f *fakeBackend) Snapshot() map[string]any       { return f.snap }
-func (f *fakeBackend) Capabilities() []map[string]any { return f.caps }
-func (f *fakeBackend) Allowlist() []allowlist.Entry   { return f.entries }
-func (f *fakeBackend) Grants() []allowlist.Grant      { return f.grants }
-
-// GrantViews mirrors the real engine's local bookkeeping: the wire document plus
-// a state the schema cannot carry.
-func (f *fakeBackend) GrantViews() []map[string]any {
-	out := make([]map[string]any, 0, len(f.grants))
-	for _, g := range f.grants {
-		doc := g.Document()
-		doc["state"] = "active"
-		if g.Revoked != nil && *g.Revoked {
-			doc["state"] = "revoked"
-		}
-		out = append(out, doc)
-	}
-	return out
-}
-func (f *fakeBackend) Jobs(string) []map[string]any       { return f.jobs }
-func (f *fakeBackend) JobTypes() map[string]string        { return map[string]string{"sdd": "not bound"} }
-func (f *fakeBackend) Services() []map[string]any         { return f.services }
-func (f *fakeBackend) PendingApprovals() []map[string]any { return f.approvs }
-func (f *fakeBackend) ProtocolVersion() int               { return 1 }
-func (f *fakeBackend) Logs(int) ([]audit.Entry, error)    { return f.logs, nil }
-func (f *fakeBackend) ScopeOf(c string, a map[string]any) string {
-	if v, ok := a["path"].(string); ok {
-		return v
-	}
-	return ""
-}
-
-func (f *fakeBackend) AddAllowlist(entry allowlist.Entry) error {
-	f.entries = append(f.entries, entry)
+func (f *fakeBackend) note(format string, args ...any) error {
+	f.changes = append(f.changes, fmt.Sprintf(format, args...))
 	return nil
 }
 
-func (f *fakeBackend) RemoveAllowlist(capability string) error {
-	for i, e := range f.entries {
-		if e.Capability == capability {
-			f.entries = append(f.entries[:i], f.entries[i+1:]...)
-			return nil
-		}
+func row() []map[string]any { return []map[string]any{{"name": "x"}} }
+
+func (f *fakeBackend) Snapshot() map[string]any           { return map[string]any{"node": "node-a"} }
+func (f *fakeBackend) Tools() []map[string]any            { return row() }
+func (f *fakeBackend) ToolErrors() []string               { return []string{} }
+func (f *fakeBackend) Workspaces() []string               { return []string{"app"} }
+func (f *fakeBackend) PendingApprovals() []map[string]any { return row() }
+func (f *fakeBackend) Grants() []map[string]any           { return row() }
+func (f *fakeBackend) Jobs(string) []map[string]any       { return row() }
+func (f *fakeBackend) Services() []map[string]any         { return row() }
+func (f *fakeBackend) Logs(int) ([]audit.Entry, error)    { return f.logs, nil }
+func (f *fakeBackend) ProtocolVersion() int               { return 2 }
+func (f *fakeBackend) SetTool(name string, on bool, ws []string) error {
+	if name == "nope" {
+		return errors.New("no tool named nope")
 	}
-	return os.ErrNotExist
+	return f.note("tool %s %v %v", name, on, ws)
 }
-
-func (f *fakeBackend) AddGrant(g allowlist.Grant) (allowlist.Grant, error) {
-	g.ID = "grant-1"
-	g.Created = time.Now().UTC().Format(time.RFC3339)
-	f.grants = append(f.grants, g)
-	f.views = nil
-	return g, nil
+func (f *fakeBackend) Decide(id string, d core.Decision) error {
+	f.source = d.Source
+	return f.note("decide %s %v %v %v", id, d.Approve, d.For, d.Always)
 }
-
-func (f *fakeBackend) RevokeGrant(id string) (allowlist.Grant, error) {
-	yes := true
-	for i := range f.grants {
-		if f.grants[i].ID == id {
-			f.grants[i].Revoked = &yes
-			return f.grants[i], nil
-		}
-	}
-	return allowlist.Grant{}, os.ErrNotExist
+func (f *fakeBackend) AddGrant(tool, ws string, d core.Decision) error {
+	return f.note("grant %s %s %v %v", tool, ws, d.For, d.Always)
 }
-
-func (f *fakeBackend) StartPairing(context.Context) error { f.started = true; return nil }
-func (f *fakeBackend) Unpair() error                      { f.paired = false; return nil }
+func (f *fakeBackend) RevokeGrant(id string) error { return f.note("revoke %s", id) }
+func (f *fakeBackend) Unpair() error               { return f.note("unpair") }
+func (f *fakeBackend) RotateKey() error            { return f.note("rotate") }
 
 func newTestServer(t *testing.T, token string) (*httptest.Server, *fakeBackend) {
 	t.Helper()
-	fb := &fakeBackend{
-		snap: map[string]any{
-			"node": "node-a", "name": "test-node", "state": "ready",
-			"connected": true, "paired": true, "version": "0.1.0",
-			"policy": map[string]any{"allowlist": 2, "grants_active": 1},
-		},
-		caps: []map[string]any{
-			{"name": "files.read", "version": "1.0.0", "kind": "tool", "risk": "auto", "state": "enabled"},
-		},
-		entries: []allowlist.Entry{{Capability: "files.read", Scopes: []string{"/ws"}, Enabled: true, Source: "policy"}},
-		logs:    []audit.Entry{{TS: "2026-10-02T00:00:00Z", Action: "allow", Outcome: "ok"}},
-	}
+	fb := &fakeBackend{logs: []audit.Entry{{TS: "2026-10-02T00:00:00Z", Action: "allow", Outcome: "ok"}}}
 	s, err := New(fb, Options{Addr: "127.0.0.1:0", Token: token, Version: "0.1.0"})
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +157,7 @@ func TestStatusIncludesControlAddrAndProtocol(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("code = %d", code)
 	}
-	if body["protocol_version"] != float64(1) {
+	if body["protocol_version"] != float64(2) {
 		t.Errorf("protocol_version = %v", body["protocol_version"])
 	}
 	if _, ok := body["control_addr"]; !ok {
@@ -223,75 +168,74 @@ func TestStatusIncludesControlAddrAndProtocol(t *testing.T) {
 	}
 }
 
-func TestCapabilitiesAndAllowlistAndGrants(t *testing.T) {
-	srv, _ := newTestServer(t, "")
-	if code, body := get(t, srv, "/api/capabilities", ""); code != http.StatusOK ||
-		len(body["capabilities"].([]any)) != 1 {
-		t.Fatalf("capabilities = %d %v", code, body)
-	}
-	if code, body := get(t, srv, "/api/allowlist", ""); code != http.StatusOK ||
-		len(body["allowlist"].([]any)) != 1 {
-		t.Fatalf("allowlist = %d %v", code, body)
-	}
-	if code, body := get(t, srv, "/api/grants", ""); code != http.StatusOK {
-		t.Fatalf("grants = %d %v", code, body)
+func TestChangesReachTheDaemonExactly(t *testing.T) {
+	for _, tc := range []struct{ path, body, want string }{
+		{"tools", `{"name":"git.log","on":true,"workspaces":["app"]}`, "tool git.log true [app]"},
+		{"tools", `{"name":"git.log","on":false}`, "tool git.log false []"},
+		{"approvals/decide", `{"id":"a","approve":true}`, "decide a true 0s false"},
+		{"approvals/decide", `{"id":"a","approve":true,"for_seconds":60}`, "decide a true 1m0s false"},
+		{"approvals/decide", `{"id":"a","approve":true,"always":true}`, "decide a true 0s true"},
+		{"approvals/decide", `{"id":"a","approve":false}`, "decide a false 0s false"},
+		{"grants", `{"tool":"t","workspace":"app","always":true}`, "grant t app 0s true"},
+		{"grants/revoke", `{"id":"g"}`, "revoke g"},
+		{"rotate-key", `{}`, "rotate"},
+		{"unpair", `{}`, "unpair"},
+		// Anything unclear changes nothing. A missing "approve" is not a yes.
+		{"approvals/decide", `{"id":"a"}`, ""},
+		{"approvals/decide", `{"id":"a","approve":true,"always":true,"for_seconds":5}`, ""},
+		{"approvals/decide", `{"id":"a","approve":true,"for_seconds":-5}`, ""},
+		{"approvals/decide", `{"id":"a","approve":true,"for_seconds":9223372036854775807}`, ""},
+		{"grants", `{"tool":"t","workspace":"app"}`, ""},
+		{"grants", `{"tool":"t","always":true,"oops":1}`, ""},
+		{"tools", `{"name":"nope","on":true}`, ""},
+	} {
+		srv, fb := newTestServer(t, "")
+		code, body := post(t, srv, "/api/"+tc.path, "", json.RawMessage(tc.body))
+		if got := strings.Join(fb.changes, "; "); got != tc.want {
+			t.Errorf("%s %s: did %q, want %q", tc.path, tc.body, got, tc.want)
+		}
+		if ok := code == http.StatusOK; ok != (tc.want != "") {
+			t.Errorf("%s %s: %d %v", tc.path, tc.body, code, body)
+		}
+		if code, _ := get(t, srv, "/api/"+tc.path, ""); code == http.StatusOK && tc.path != "tools" && tc.path != "grants" {
+			t.Errorf("GET %s changed something or pretended to", tc.path)
+		}
 	}
 }
 
-func TestAllowlistMutation(t *testing.T) {
+// Any page open in the owner's browser can reach 127.0.0.1. None may approve.
+func TestOtherWebsitesCannotUseTheControlSurface(t *testing.T) {
 	srv, fb := newTestServer(t, "")
-	code, body := post(t, srv, "/api/allowlist", "",
-		map[string]any{"capability": "files.write", "scopes": []string{"/ws"}})
-	if code != http.StatusOK {
-		t.Fatalf("code = %d %v", code, body)
-	}
-	if len(fb.entries) != 2 || fb.entries[1].Source != allowlist.SourceUI {
-		t.Fatalf("entries = %+v — the shell is a UI authority and must be labelled as one", fb.entries)
-	}
-	code, _ = post(t, srv, "/api/allowlist/remove", "", map[string]any{"capability": "files.write"})
-	if code != http.StatusOK {
-		t.Fatalf("remove code = %d", code)
-	}
-	if code, _ = post(t, srv, "/api/allowlist/remove", "", map[string]any{"capability": "nope"}); code != http.StatusNotFound {
-		t.Fatalf("removing an unknown row → %d, want 404", code)
-	}
-}
-
-func TestGrantMutation(t *testing.T) {
-	srv, fb := newTestServer(t, "")
-	code, body := post(t, srv, "/api/grants", "", map[string]any{
-		"capability": "files.write", "mode": "time", "ttl": 300,
-	})
-	if code != http.StatusOK {
-		t.Fatalf("code = %d %v", code, body)
-	}
-	if len(fb.grants) != 1 || fb.grants[0].Source != allowlist.SourceUI {
-		t.Fatalf("grants = %+v", fb.grants)
-	}
-	if code, _ = post(t, srv, "/api/grants/revoke", "", map[string]any{"id": "grant-1"}); code != http.StatusOK {
-		t.Fatal("revoke should succeed")
-	}
-	if fb.grants[0].Revoked == nil || !*fb.grants[0].Revoked {
-		t.Fatal("the grant should be marked revoked")
-	}
-	if code, _ = post(t, srv, "/api/grants/revoke", "", map[string]any{"id": "nope"}); code != http.StatusNotFound {
-		t.Fatalf("revoking an unknown grant → %d, want 404", code)
-	}
-}
-
-func TestUnknownFieldsInRequestsAreRejected(t *testing.T) {
-	srv, _ := newTestServer(t, "")
-	// A typo in a management request should fail loudly, not silently do nothing.
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/grants",
-		strings.NewReader(`{"capability":"files.write","mode":"perpetual","oops":true}`))
-	req.Header.Set("Content-Type", "application/json")
-	res, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("unknown field → %d, want 400", res.StatusCode)
+	host := strings.TrimPrefix(srv.URL, "http://")
+	for _, tc := range []struct {
+		name, host, origin, site string
+		ok                       bool
+	}{
+		{"command line", host, "", "", true},
+		{"own page", host, srv.URL, "same-origin", true},
+		{"other site", host, "https://evil.example", "cross-site", false},
+		{"other site, no origin", host, "", "cross-site", false},
+		{"sandboxed frame", host, "null", "cross-site", false},
+		{"other local port", host, "http://127.0.0.1:1", "same-site", false},
+		{"dns rebinding", "evil.example", "http://evil.example", "same-origin", false},
+		{"lookalike host", "127.evil.example", "", "", false},
+	} {
+		fb.changes = nil
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/approvals/decide", strings.NewReader(`{"id":"a","approve":true}`))
+		req.Host = tc.host
+		for k, v := range map[string]string{"Origin": tc.origin, "Sec-Fetch-Site": tc.site} {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if approved := len(fb.changes) > 0; approved != tc.ok {
+			t.Errorf("%s: approved = %v, want %v", tc.name, approved, tc.ok)
+		}
 	}
 }
 
@@ -311,36 +255,10 @@ func TestLogsLimitIsBounded(t *testing.T) {
 
 func TestJobsServicesApprovalsEndpoints(t *testing.T) {
 	srv, _ := newTestServer(t, "")
-	for _, path := range []string{"/api/jobs", "/api/services", "/api/approvals", "/api/health"} {
+	for _, path := range []string{"/api/tools", "/api/grants", "/api/jobs", "/api/services", "/api/approvals", "/api/health"} {
 		if code, body := get(t, srv, path, ""); code != http.StatusOK {
 			t.Fatalf("%s → %d %v", path, code, body)
 		}
-	}
-}
-
-func TestScopeEndpoint(t *testing.T) {
-	srv, _ := newTestServer(t, "")
-	code, body := post(t, srv, "/api/scope", "", map[string]any{
-		"capability": "files.read", "arguments": map[string]any{"path": "/ws/a.txt"},
-	})
-	if code != http.StatusOK || body["scope"] != "/ws/a.txt" {
-		t.Fatalf("code = %d body = %v", code, body)
-	}
-}
-
-func TestPairAndUnpair(t *testing.T) {
-	srv, fb := newTestServer(t, "")
-	if code, _ := post(t, srv, "/api/pair", "", map[string]any{}); code != http.StatusOK {
-		t.Fatalf("pair → %d", code)
-	}
-	if !fb.started {
-		t.Fatal("pair should have reached the backend")
-	}
-	if code, _ := post(t, srv, "/api/unpair", "", map[string]any{}); code != http.StatusOK {
-		t.Fatalf("unpair → %d", code)
-	}
-	if fb.paired {
-		t.Fatal("unpair should clear the paired flag")
 	}
 }
 

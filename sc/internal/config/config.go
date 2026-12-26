@@ -2,8 +2,8 @@
 //
 // The shape mirrors the sarathyos seed (server/paths/services/logging sections)
 // with SC-specific additions: the gateway URL the node dials OUT to, the local
-// control surface the shells talk to (spec section 8.5), the workspace scopes
-// the node may touch, and the allowlist defaults.
+// control surface the shells talk to (spec section 8.5), and the workspaces
+// tools may work in.
 //
 // Every field has a working default so a bare `sc run` with no config file
 // still produces a well-formed, local-only daemon. That matters because the
@@ -12,10 +12,15 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -43,14 +48,14 @@ const (
 type Config struct {
 	// Node identity. NodeID is derived (host-scoped) when left empty so two
 	// daemons on one host cannot collide.
-	Node     NodeConfig      `yaml:"node"`
-	Gateway  GatewayConfig   `yaml:"gateway"`
-	Control  ControlConfig   `yaml:"control"`
-	Scopes   []string        `yaml:"scopes"`
-	Services []ServiceConfig `yaml:"services"`
-	Policy   PolicyConfig    `yaml:"policy"`
-	Paths    PathsConfig     `yaml:"paths"`
-	Logging  LoggingConfig   `yaml:"logging"`
+	Node    NodeConfig    `yaml:"node"`
+	Gateway GatewayConfig `yaml:"gateway"`
+	Control ControlConfig `yaml:"control"`
+	// Workspaces maps a name to a folder. The gateway only ever sees the name.
+	Workspaces map[string]string `yaml:"workspaces"`
+	Services   []ServiceConfig   `yaml:"services"`
+	Paths      PathsConfig       `yaml:"paths"`
+	Logging    LoggingConfig     `yaml:"logging"`
 }
 
 // NodeConfig is this node's identity as presented to the gateway.
@@ -70,6 +75,10 @@ type GatewayConfig struct {
 	// before marking the node offline. Echoed so the two clocks agree.
 	WatchdogGrace Duration `yaml:"watchdog_grace"`
 	DialTimeout   Duration `yaml:"dial_timeout"`
+	// AllowInsecure permits ws:// to another machine. Login proves who is at each
+	// end, but only TLS or an encrypted network such as a tailnet stops someone in
+	// between from altering what follows.
+	AllowInsecure bool `yaml:"allow_insecure"`
 }
 
 // ControlConfig is the local control surface shared by scctl and the shell UI
@@ -81,19 +90,6 @@ type ControlConfig struct {
 	// Token, when set, must be presented as `Authorization: Bearer <token>`
 	// or `?token=`. Empty means OS-local access only (same-user on loopback).
 	Token string `yaml:"token"`
-}
-
-// PolicyConfig carries the allowlist defaults (spec section 6). Deny is
-// intentionally absent: `deny` is hard-coded and cannot be configured off.
-type PolicyConfig struct {
-	// DefaultRisk is applied to a capability that does not declare one.
-	DefaultRisk string `yaml:"default_risk"`
-	// AutoGrantOnPair lists capabilities granted at pairing time
-	// (spec section 6.2: pairing-time defaults are a legitimate grant source).
-	AutoGrantOnPair []string `yaml:"auto_grant_on_pair"`
-	// RequireApprovalForAsk forces `ask` capabilities through the elevation
-	// pipeline even when a matching grant exists. Escape hatch for operators.
-	RequireApprovalForAsk bool `yaml:"require_approval_for_ask"`
 }
 
 // ServiceConfig declares a node-local service the SC is willing to expose
@@ -114,6 +110,8 @@ type PathsConfig struct {
 	AuditLog string `yaml:"audit_log"`
 	Keyring  string `yaml:"keyring"`
 	State    string `yaml:"state"`
+	// Tools is the folder holding the owner's own tool definitions.
+	Tools string `yaml:"tools"`
 }
 
 // LoggingConfig mirrors the sarathyos seed.
@@ -193,10 +191,6 @@ func Default() Config {
 			Host:    DefaultControlHost,
 			Port:    DefaultControlPort,
 		},
-		Scopes: nil,
-		Policy: PolicyConfig{
-			DefaultRisk: "ask",
-		},
 		Paths: PathsConfig{
 			DataDir: DefaultDataDir,
 		},
@@ -214,14 +208,18 @@ func Load(path string) (Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return cfg, cfg.finalize()
+			return cfg, cfg.Normalize()
 		}
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	// Unknown keys are refused: a misspelled setting in a file that decides what
+	// this machine exposes must not be ignored quietly.
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if err := cfg.finalize(); err != nil {
+	if err := cfg.Normalize(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -243,8 +241,8 @@ func (c Config) Save(path string) error {
 	return nil
 }
 
-// finalize fills derived values and rejects unsafe settings.
-func (c *Config) finalize() error {
+// Normalize fills derived values and rejects unsafe settings.
+func (c *Config) Normalize() error {
 	if c.Node.Name == "" {
 		c.Node.Name = DefaultNodeName
 	}
@@ -263,7 +261,10 @@ func (c *Config) finalize() error {
 	if c.Gateway.URL == "" {
 		c.Gateway.URL = DefaultGatewayURL
 	}
-	if err := validateGatewayURL(c.Gateway.URL); err != nil {
+	if !nodeID.MatchString(c.Node.ID) {
+		return fmt.Errorf("node.id %q must be letters, digits, '.', '_' or '-', at most 128", c.Node.ID)
+	}
+	if err := c.CheckGateway(); err != nil {
 		return err
 	}
 	if c.Gateway.HeartbeatInterval <= 0 {
@@ -320,26 +321,66 @@ func (c *Config) finalize() error {
 			return fmt.Errorf("control.port %d out of range", c.Control.Port)
 		}
 	}
-	if c.Policy.DefaultRisk == "" {
-		c.Policy.DefaultRisk = "ask"
+	if c.Paths.Tools == "" {
+		c.Paths.Tools = filepath.Join(dataDir, "tools.d")
+	} else if expanded, err := Expand(c.Paths.Tools); err == nil {
+		c.Paths.Tools = expanded
 	}
-	if err := validateRisk(c.Policy.DefaultRisk); err != nil {
-		return err
+	return c.resolveWorkspaces()
+}
+
+var (
+	nodeID        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	workspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+)
+
+// resolveWorkspaces turns every workspace into an absolute path and refuses one
+// that would expose the daemon's own files. That also rules out the home folder
+// in the usual layout, and with it SSH keys and shell startup files.
+func (c *Config) resolveWorkspaces() error {
+	out := make(map[string]string, len(c.Workspaces))
+	for name, raw := range c.Workspaces {
+		if !workspaceName.MatchString(name) {
+			return fmt.Errorf("workspace name %q must be lower case letters, digits, '-' or '_'", name)
+		}
+		path, err := Expand(raw)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("workspace %s: %q must be an absolute path or start with ~/", name, raw)
+		}
+		path = filepath.Clean(path)
+		for _, private := range []string{c.Paths.DataDir, c.Paths.Tools, filepath.Dir(c.Paths.Keyring), filepath.Dir(c.Paths.State)} {
+			if overlaps(path, private) {
+				return fmt.Errorf("workspace %s: %s overlaps the client's own files in %s; choose a project folder",
+					name, path, private)
+			}
+		}
+		out[name] = path
 	}
+	c.Workspaces = out
 	return nil
 }
 
-// Scopes returns the configured workspace scopes, expanded and cleaned.
-func (c Config) ScopeList() ([]string, error) {
-	out := make([]string, 0, len(c.Scopes))
-	for _, s := range c.Scopes {
-		p, err := Expand(s)
-		if err != nil {
-			return nil, err
+func overlaps(a, b string) bool {
+	a, b = realPath(a), realPath(b)
+	return a == b || a == "/" || b == "/" ||
+		strings.HasPrefix(a, b+string(filepath.Separator)) || strings.HasPrefix(b, a+string(filepath.Separator))
+}
+
+// realPath follows symlinks as far as the path exists.
+func realPath(p string) string {
+	rest := ""
+	for probe := filepath.Clean(p); ; probe = filepath.Dir(probe) {
+		if r, err := filepath.EvalSymlinks(probe); err == nil {
+			return filepath.Join(r, rest)
 		}
-		out = append(out, filepath.Clean(p))
+		if probe == filepath.Dir(probe) {
+			return filepath.Clean(p)
+		}
+		rest = filepath.Join(filepath.Base(probe), rest)
 	}
-	return out, nil
 }
 
 // ControlAddr is the host:port the control surface binds.
@@ -373,30 +414,24 @@ func isLoopback(host string) bool {
 	return strings.HasPrefix(host, "127.")
 }
 
-func validateRisk(risk string) error {
-	switch risk {
-	case "auto", "ask", "deny":
-		return nil
-	default:
-		return fmt.Errorf("policy.default_risk %q must be auto, ask or deny", risk)
+// CheckGateway enforces that the node is a client, always, and that what it says
+// after login cannot be altered on the way.
+func (c Config) CheckGateway() error {
+	u, err := url.Parse(c.Gateway.URL)
+	if err != nil {
+		return fmt.Errorf("gateway.url %q: %w", c.Gateway.URL, err)
 	}
-}
-
-// validateGatewayURL enforces the dial-out-only invariant: the node is a client,
-// always. A configuration that points the SC at anything but ws/wss, or that
-// names a non-loopback bind-looking URL, is rejected at load time rather than
-// discovered at first connect.
-func validateGatewayURL(raw string) error {
-	lowered := strings.ToLower(raw)
-	if !strings.HasPrefix(lowered, "ws://") && !strings.HasPrefix(lowered, "wss://") {
-		return fmt.Errorf("gateway.url %q must use ws:// or wss:// (the SC dials out only)", raw)
+	if u.Scheme != "ws" && u.Scheme != "wss" {
+		return fmt.Errorf("gateway.url %q must use ws:// or wss:// (the SC dials out only)", c.Gateway.URL)
 	}
-	rest := raw[strings.Index(raw, "://")+3:]
-	if rest == "" {
-		return fmt.Errorf("gateway.url %q has no host", raw)
+	if u.Hostname() == "" {
+		return fmt.Errorf("gateway.url %q has no host", c.Gateway.URL)
 	}
-	if strings.HasPrefix(rest, "/") {
-		return fmt.Errorf("gateway.url %q has no host", raw)
+	ip := net.ParseIP(u.Hostname())
+	local := u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
+	if u.Scheme == "ws" && !local && !c.Gateway.AllowInsecure {
+		return fmt.Errorf("gateway.url %q is not encrypted; use wss://, or set gateway.allow_insecure: true "+
+			"if the connection already runs inside an encrypted network such as a tailnet", c.Gateway.URL)
 	}
 	return nil
 }

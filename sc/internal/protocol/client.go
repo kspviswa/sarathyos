@@ -18,9 +18,11 @@ const DefaultHeartbeatInterval = 30 * time.Second
 // Backoff bounds for reconnect. The node dials OUT; losing the gateway must
 // never take the SC down, it just retries with jittered exponential backoff.
 const (
-	backoffMin     = 500 * time.Millisecond
-	backoffMax     = 30 * time.Second
-	backoffJitter  = 0.25
+	backoffMin = 500 * time.Millisecond
+	backoffMax = 30 * time.Second
+	// refusedRetry paces a node the gateway turned away. Retrying quickly cannot
+	// help, because a person has to act first.
+	refusedRetry   = 2 * time.Minute
 	dialTimeoutDef = 10 * time.Second
 )
 
@@ -32,6 +34,12 @@ type ClientOptions struct {
 	Logger            *slog.Logger
 	OnConnected       func(ctx context.Context) error
 	OnDisconnected    func()
+	// Login authenticates each new socket before anything else crosses it.
+	// Required: a client without one refuses to connect.
+	Login func(ctx context.Context, io FrameIO) error
+	// OnRefused is called when the gateway ends an accepted login, normally
+	// because the node was revoked.
+	OnRefused         func(ErrRefused)
 	ReconnectDisabled bool
 }
 
@@ -49,7 +57,6 @@ type Client struct {
 
 	mu      sync.RWMutex
 	closed  bool
-	connGen uint64
 	lastErr error
 }
 
@@ -86,7 +93,6 @@ func (c *Client) setConn(conn *websocket.Conn) {
 	defer c.mu.Unlock()
 	c.conn = conn
 	c.lastErr = nil
-	c.connGen++
 }
 
 func (c *Client) clearConn() {
@@ -103,7 +109,14 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		err := c.session(ctx, handler)
+		linked, err := c.session(ctx, handler)
+		if linked {
+			backoff = backoffMin
+		}
+		wait := jitter(backoff)
+		if errors.As(err, new(ErrRefused)) || errors.Is(err, ErrGatewayChanged) {
+			wait = jitter(refusedRetry)
+		}
 		switch {
 		case ctx.Err() != nil:
 			return nil
@@ -113,7 +126,7 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 			c.mu.Lock()
 			c.lastErr = err
 			c.mu.Unlock()
-			c.opts.Logger.Warn("sc link down", "err", err, "retry_in", backoff)
+			c.opts.Logger.Warn("sc link down", "err", err, "retry_in", wait)
 		}
 
 		if c.opts.ReconnectDisabled {
@@ -125,7 +138,7 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(jitter(backoff)):
+		case <-time.After(wait):
 		}
 		backoff *= 2
 		if backoff > backoffMax {
@@ -152,58 +165,103 @@ func (c *Client) Close() {
 	}
 }
 
-// session performs one dial + read loop.
-func (c *Client) session(ctx context.Context, handler Handler) error {
-	dialCtx, cancel := context.WithTimeout(ctx, c.opts.DialTimeout)
-	defer cancel()
-
-	conn, _, err := websocket.Dial(dialCtx, c.opts.URL, nil)
-	if err != nil {
-		return fmt.Errorf("dial %s: %w", c.opts.URL, err)
+// session performs one dial, login and read loop. linked reports whether login
+// succeeded, so a later drop starts its retries from the short end again.
+func (c *Client) session(ctx context.Context, handler Handler) (linked bool, err error) {
+	if c.opts.Login == nil {
+		return false, errors.New("sc: refusing to connect without a login")
 	}
-	// 64KiB is plenty for this protocol; keep it bounded.
-	conn.SetReadLimit(64 << 10)
+	conn, err := dialLogin(ctx, c.codec, c.opts.URL, c.opts.DialTimeout, c.opts.Login)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+	conn.SetReadLimit(inboundLimit)
+
 	c.setConn(conn)
 	defer func() {
 		c.clearConn()
-		_ = conn.Close(websocket.StatusNormalClosure, "")
 		if c.opts.OnDisconnected != nil {
 			c.opts.OnDisconnected()
 		}
 	}()
-
 	c.opts.Logger.Info("sc linked", "url", c.opts.URL, "node", c.codec.Node())
 	if c.opts.OnConnected != nil {
 		if err := c.opts.OnConnected(ctx); err != nil {
-			return fmt.Errorf("post-connect hook: %w", err)
+			return true, fmt.Errorf("post-connect hook: %w", err)
 		}
 	}
-
-	sessionCtx, cancelSession := context.WithCancel(ctx)
-	defer cancelSession()
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer cancelSession()
-		c.readLoop(sessionCtx, conn, handler)
-	}()
-	wg.Wait()
-	return ctx.Err()
+	return true, c.readLoop(ctx, conn, handler)
 }
 
-func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, handler Handler) {
+// dialLogin opens a socket and authenticates it. Until login succeeds the peer is
+// a stranger, so it gets little to work with, and the caller keeps the socket
+// private so no other goroutine can send through it.
+func dialLogin(
+	ctx context.Context, codec *Codec, url string, timeout time.Duration, login func(context.Context, FrameIO) error,
+) (*websocket.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, _, err := websocket.Dial(dialCtx, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", url, err)
+	}
+	conn.SetReadLimit(8 << 10)
+	if err := login(ctx, loginIO{codec, conn}); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		return nil, err
+	}
+	return conn, nil
+}
+
+// LoginOnce connects, runs login and hangs up. Pairing uses it: a node that is
+// not paired yet has nothing else to say.
+func LoginOnce(ctx context.Context, codec *Codec, url string, timeout time.Duration, login func(context.Context, FrameIO) error) error {
+	conn, err := dialLogin(ctx, codec, url, timeout, login)
+	if err != nil {
+		return err
+	}
+	return conn.Close(websocket.StatusNormalClosure, "")
+}
+
+// inboundLimit bounds a frame from the gateway. The largest legitimate one is a
+// files.write, so this is also the practical size limit for a remote write.
+const inboundLimit = 256 << 10
+
+// loginIO is the only access to a socket that has not logged in.
+type loginIO struct {
+	codec *Codec
+	conn  *websocket.Conn
+}
+
+func (l loginIO) Send(ctx context.Context, t MessageType, payload any) error {
+	env, err := l.codec.NewMsg(t, NewID(), payload)
+	if err != nil {
+		return err
+	}
+	raw, err := l.codec.Encode(env)
+	if err != nil {
+		return err
+	}
+	return l.conn.Write(ctx, websocket.MessageText, raw)
+}
+
+func (l loginIO) Recv(ctx context.Context) (Envelope, error) {
+	_, raw, err := l.conn.Read(ctx)
+	if err != nil {
+		return Envelope{}, err
+	}
+	return l.codec.Decode(raw)
+}
+
+func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, handler Handler) error {
 	for {
-		if ctx.Err() != nil {
-			return
-		}
 		typ, raw, err := conn.Read(ctx)
 		if err != nil {
-			if ctx.Err() == nil && !c.isClosed() {
-				c.opts.Logger.Debug("sc read ended", "err", err)
+			if ctx.Err() != nil || c.isClosed() {
+				return nil
 			}
-			return
+			return fmt.Errorf("link lost: %w", err)
 		}
 		if typ != websocket.MessageText {
 			c.opts.Logger.Warn("dropping non-text frame", "type", typ)
@@ -211,7 +269,6 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, handler Han
 		}
 		env, err := c.codec.Decode(raw)
 		if err != nil {
-			// Spec 5.3: unknown/invalid type → drop + error reply, never execute.
 			c.opts.Logger.Warn("dropping invalid frame", "err", err)
 			c.replyError(ctx, raw, err)
 			continue
@@ -219,6 +276,17 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, handler Han
 		if !c.codec.Registry().AcceptsInbound(env.Type) {
 			c.opts.Logger.Warn("dropping out-of-direction frame", "type", env.Type)
 			continue
+		}
+		if env.Type == TypeAuthResult {
+			var res AuthResultPayload
+			if err := json.Unmarshal(env.Payload, &res); err != nil || res.Status == StatusAccepted {
+				continue
+			}
+			refused := ErrRefused(res)
+			if c.opts.OnRefused != nil {
+				c.opts.OnRefused(refused)
+			}
+			return refused
 		}
 		if err := handler(ctx, env); err != nil {
 			c.opts.Logger.Error("handler failed", "type", env.Type, "err", err)
@@ -236,10 +304,6 @@ func (c *Client) replyError(ctx context.Context, raw []byte, cause error) {
 		} `json:"payload"`
 	}
 	_ = json.Unmarshal(raw, &probe)
-	code := CodeInvalidArguments
-	if errors.As(cause, new(ErrUnknownType)) {
-		code = CodeInvalidArguments
-	}
 	if probe.Payload.CallID == "" {
 		// Nothing to correlate: the spec says drop.
 		return
@@ -247,7 +311,7 @@ func (c *Client) replyError(ctx context.Context, raw []byte, cause error) {
 	env, err := c.codec.NewMsg(TypeToolResult, "re:"+probe.ID, ToolResultPayload{
 		CallID: probe.Payload.CallID,
 		OK:     false,
-		Code:   code,
+		Code:   CodeInvalidArguments,
 		Error:  cause.Error(),
 	})
 	if err != nil {

@@ -14,7 +14,7 @@ func TestOpenCreatesAPrivateStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetPairingKey("sc-abc"); err != nil {
+	if err := s.Set(SecretNodeKey, "sc-abc"); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(path)
@@ -39,7 +39,7 @@ func TestSecretsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.SetPairingKey("sc-secret"); err != nil {
+	if err := a.Set(SecretNodeKey, "sc-secret"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Set(SecretControlTok, "tok"); err != nil {
@@ -50,11 +50,8 @@ func TestSecretsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := b.PairingKey(); got != "sc-secret" {
-		t.Fatalf("pairing key = %q", got)
-	}
-	if !b.Paired() {
-		t.Fatal("Paired() should be true once a key is stored")
+	if got := b.GetDefault(SecretNodeKey, ""); got != "sc-secret" {
+		t.Fatalf("node key = %q", got)
 	}
 	if got := b.GetDefault(SecretControlTok, ""); got != "tok" {
 		t.Fatalf("control token = %q", got)
@@ -74,7 +71,7 @@ func TestGetMissingReturnsErrNotFound(t *testing.T) {
 
 func TestOpenRefusesAWorldReadableStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keyring.json")
-	if err := os.WriteFile(path, []byte(`{"pairing_key":{"value":"x"}}`), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(`{"node_key":{"value":"x"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := Open(path)
@@ -92,16 +89,16 @@ func TestDeleteIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(SecretPairingKey); err != nil {
+	if err := s.Delete(SecretNodeKey); err != nil {
 		t.Fatalf("deleting an absent secret should be a no-op: %v", err)
 	}
-	if err := s.SetPairingKey("x"); err != nil {
+	if err := s.Set(SecretNodeKey, "x"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(SecretPairingKey); err != nil {
+	if err := s.Delete(SecretNodeKey); err != nil {
 		t.Fatal(err)
 	}
-	if s.Paired() {
+	if s.Has(SecretNodeKey) {
 		t.Fatal("the key should be gone")
 	}
 }
@@ -109,13 +106,13 @@ func TestDeleteIsIdempotent(t *testing.T) {
 func TestCreatedAtIsStableAcrossUpdates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keyring.json")
 	s, _ := Open(path)
-	_ = s.SetPairingKey("first")
-	created, ok := s.CreatedAt(SecretPairingKey)
+	_ = s.Set(SecretNodeKey, "first")
+	created, ok := s.CreatedAt(SecretNodeKey)
 	if !ok {
 		t.Fatal("created_at should be recorded")
 	}
-	_ = s.SetPairingKey("second")
-	again, _ := s.CreatedAt(SecretPairingKey)
+	_ = s.Set(SecretNodeKey, "second")
+	again, _ := s.CreatedAt(SecretNodeKey)
 	if again != created {
 		t.Fatalf("created_at changed on update: %q → %q", created, again)
 	}
@@ -124,14 +121,14 @@ func TestCreatedAtIsStableAcrossUpdates(t *testing.T) {
 func TestRedactedNeverReturnsValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keyring.json")
 	s, _ := Open(path)
-	_ = s.SetPairingKey("super-secret-value")
+	_ = s.Set(SecretNodeKey, "super-secret-value")
 	for _, row := range s.Redacted() {
 		for k, v := range row {
 			if strings.Contains(v, "super-secret-value") {
 				t.Fatalf("Redacted leaked the value in %q: %s", k, v)
 			}
 		}
-		if row["name"] != SecretPairingKey {
+		if row["name"] != SecretNodeKey {
 			t.Fatalf("row = %v", row)
 		}
 	}
@@ -160,5 +157,25 @@ func TestOpenRejectsACorruptStore(t *testing.T) {
 	}
 	if _, err := Open(path); err == nil {
 		t.Fatal("a corrupt store must fail loudly rather than silently reset")
+	}
+}
+
+// `sc pair` and the daemon hold the same file open. Without a reload on write,
+// whichever saved last would erase the other's change.
+func TestTwoProcessesDoNotOverwriteEachOther(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keyring.json")
+	a, _ := Open(path)
+	b, _ := Open(path)
+	if err := a.Set(SecretNodeKey, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set(SecretGatewayKey, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !a.Has(SecretNodeKey) || !a.Has(SecretGatewayKey) {
+		t.Fatalf("names after both writes = %v", a.Names())
 	}
 }

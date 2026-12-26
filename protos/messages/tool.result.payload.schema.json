@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/messages/tool.result.payload.schema.json",
   "title": "tool.result",
-  "description": "SC -> gateway capability result (spec 5.3).",
+  "description": "Answer to tool.call. needs_approval is interim; a final result with the same call_id follows.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,28 +17,20 @@
     "ok": {
       "type": "boolean"
     },
-    "data": {
-      "type": [
-        "object",
-        "array",
-        "string",
-        "number",
-        "boolean",
-        "null"
-      ]
-    },
+    "data": {},
     "error": {
       "type": "string"
     },
     "code": {
-      "type": "string",
       "enum": [
         "needs_approval",
         "denied",
+        "expired",
         "not_found",
         "disabled",
         "scope_violation",
         "invalid_arguments",
+        "busy",
         "internal"
       ]
     }

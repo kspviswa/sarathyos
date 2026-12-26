@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/messages.schema.json",
   "title": "SC Dispatch Table",
-  "description": "Every legal message: strict envelope plus a payload schema selected by the message type. Unknown types fail validation (SARATHY_CLIENTS_SPEC.md 5.3).",
+  "description": "Every legal frame: the envelope plus the payload schema for its type. Unknown types fail.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,41 +15,36 @@
   ],
   "properties": {
     "v": {
-      "const": 1
+      "const": 2
     },
     "type": {
       "enum": [
         "approval.request",
-        "approval.response",
+        "approval.update",
+        "auth.challenge",
+        "auth.hello",
+        "auth.proof",
+        "auth.result",
         "capability.update",
         "heartbeat",
-        "hello",
-        "job.artifact",
         "job.cancel",
         "job.events",
         "job.status",
         "job.submit",
-        "node.add",
-        "node.list",
-        "node.revoke",
-        "pair.confirm",
-        "pair.request",
-        "svc.proxy",
-        "svc.register",
         "tool.call",
-        "tool.result",
-        "tool.stream"
+        "tool.result"
       ]
     },
     "id": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 200
+      "maxLength": 200,
+      "description": "Message id. A reply uses re:<id of the request>."
     },
     "node": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 200
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "The node this connection belongs to, in both directions."
     },
     "ts": {
       "type": "string",
@@ -83,7 +78,7 @@
       "if": {
         "properties": {
           "type": {
-            "const": "approval.response"
+            "const": "approval.update"
           }
         },
         "required": [
@@ -93,7 +88,83 @@
       "then": {
         "properties": {
           "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/approval.response.payload.schema.json"
+            "$ref": "https://sarathy.local/schemas/messages/approval.update.payload.schema.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "auth.challenge"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "https://sarathy.local/schemas/messages/auth.challenge.payload.schema.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "auth.hello"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "https://sarathy.local/schemas/messages/auth.hello.payload.schema.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "auth.proof"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "https://sarathy.local/schemas/messages/auth.proof.payload.schema.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "auth.result"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "https://sarathy.local/schemas/messages/auth.result.payload.schema.json"
           }
         }
       }
@@ -132,44 +203,6 @@
         "properties": {
           "payload": {
             "$ref": "https://sarathy.local/schemas/messages/heartbeat.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "hello"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/hello.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "job.artifact"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/job.artifact.payload.schema.json"
           }
         }
       }
@@ -254,139 +287,6 @@
       "if": {
         "properties": {
           "type": {
-            "const": "node.add"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/node.add.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "node.list"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/node.list.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "node.revoke"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/node.revoke.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "pair.confirm"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/pair.confirm.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "pair.request"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/pair.request.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "svc.proxy"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/svc.proxy.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "svc.register"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/svc.register.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
             "const": "tool.call"
           }
         },
@@ -417,25 +317,6 @@
         "properties": {
           "payload": {
             "$ref": "https://sarathy.local/schemas/messages/tool.result.payload.schema.json"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "tool.stream"
-          }
-        },
-        "required": [
-          "type"
-        ]
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "https://sarathy.local/schemas/messages/tool.stream.payload.schema.json"
           }
         }
       }

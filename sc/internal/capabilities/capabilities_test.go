@@ -32,7 +32,7 @@ func TestFilesReadReadsInsideScope(t *testing.T) {
 	}
 	a := NewFilesRead()
 	out, err := a.Invoke(context.Background(),
-		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": target})
+		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": filepath.Base(target)})
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
@@ -43,14 +43,8 @@ func TestFilesReadReadsInsideScope(t *testing.T) {
 	if doc["truncated"] != false {
 		t.Fatalf("truncated = %v", doc["truncated"])
 	}
-	// The adapter reports the symlink-resolved path, and macOS temp dirs live
-	// behind one (/var -> /private/var).
-	want, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if doc["path"] != want {
-		t.Fatalf("path = %v, want %v", doc["path"], want)
+	if doc["path"] != "hello.txt" {
+		t.Fatalf("path = %v: a result must not reveal where the workspace lives", doc["path"])
 	}
 }
 
@@ -62,7 +56,7 @@ func TestFilesReadRefusesOutsideTheAuthorisedScope(t *testing.T) {
 	}
 	a := NewFilesRead()
 	_, err := a.Invoke(context.Background(),
-		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": secret})
+		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": "../private/secret.txt"})
 	if !errors.Is(err, registry.ErrScopeViolation) {
 		t.Fatalf("err = %v, want ErrScopeViolation", err)
 	}
@@ -79,7 +73,7 @@ func TestFilesReadRefusesSymlinkEscape(t *testing.T) {
 	}
 	a := NewFilesRead()
 	_, err := a.Invoke(context.Background(),
-		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": link})
+		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": "link"})
 	if !errors.Is(err, registry.ErrScopeViolation) {
 		t.Fatalf("err = %v, want ErrScopeViolation — a symlink out of scope must fail", err)
 	}
@@ -90,7 +84,7 @@ func TestFilesReadMissingFileIsNotFound(t *testing.T) {
 	a := NewFilesRead()
 	_, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": filepath.Join(ws, "absent.txt")})
+		map[string]any{"path": "absent.txt"})
 	if !errors.Is(err, registry.ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
@@ -100,7 +94,7 @@ func TestFilesReadDirectoryIsInvalid(t *testing.T) {
 	ws, _ := workspace(t)
 	a := NewFilesRead()
 	_, err := a.Invoke(context.Background(),
-		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": ws})
+		registry.Context{Node: "n", Scope: ws}, map[string]any{"path": "."})
 	if !errors.Is(err, registry.ErrInvalidArgument) {
 		t.Fatalf("err = %v, want ErrInvalidArgument", err)
 	}
@@ -116,7 +110,7 @@ func TestFilesReadTruncatesAndSaysSo(t *testing.T) {
 	a := NewFilesRead()
 	out, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": target, "max_bytes": float64(100)})
+		map[string]any{"path": filepath.Base(target), "max_bytes": float64(100)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +133,8 @@ func TestFilesReadRejectsBadArguments(t *testing.T) {
 		{},
 		{"path": ""},
 		{"path": 42},
-		{"path": "/tmp/x", "max_bytes": float64(0)},
-		{"path": "/tmp/x", "max_bytes": float64(MaxReadBytes + 1)},
+		{"path": "x", "max_bytes": float64(0)},
+		{"path": "x", "max_bytes": float64(MaxReadBytes + 1)},
 	}
 	for i, args := range cases {
 		if _, err := a.Invoke(context.Background(),
@@ -156,7 +150,7 @@ func TestFilesWriteWritesInsideScope(t *testing.T) {
 	a := NewFilesWrite()
 	out, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": target, "content": "written"})
+		map[string]any{"path": filepath.Base(target), "content": "written"})
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
@@ -178,17 +172,17 @@ func TestFilesWriteAppendAndOverwrite(t *testing.T) {
 	target := filepath.Join(ws, "out.txt")
 	a := NewFilesWrite()
 	ctx := registry.Context{Node: "n", Scope: ws}
-	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": target, "content": "a", "append": true}); err != nil {
+	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": filepath.Base(target), "content": "a", "append": true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": target, "content": "b", "append": true}); err != nil {
+	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": filepath.Base(target), "content": "b", "append": true}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(target)
 	if string(got) != "ab" {
 		t.Fatalf("after appends = %q, want %q", got, "ab")
 	}
-	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": target, "content": "c"}); err != nil {
+	if _, err := a.Invoke(context.Background(), ctx, map[string]any{"path": filepath.Base(target), "content": "c"}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = os.ReadFile(target)
@@ -203,7 +197,7 @@ func TestFilesWriteRefusesOutsideScope(t *testing.T) {
 	a := NewFilesWrite()
 	_, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": target, "content": "x"})
+		map[string]any{"path": "../private/evil.txt", "content": "x"})
 	if !errors.Is(err, registry.ErrScopeViolation) {
 		t.Fatalf("err = %v, want ErrScopeViolation", err)
 	}
@@ -218,7 +212,7 @@ func TestFilesWriteHonoursMode(t *testing.T) {
 	a := NewFilesWrite()
 	if _, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": target, "content": "x", "mode": "0600"}); err != nil {
+		map[string]any{"path": filepath.Base(target), "content": "x", "mode": "0600"}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(target)
@@ -230,7 +224,7 @@ func TestFilesWriteHonoursMode(t *testing.T) {
 	}
 	if _, err := a.Invoke(context.Background(),
 		registry.Context{Node: "n", Scope: ws},
-		map[string]any{"path": filepath.Join(ws, "b.txt"), "content": "x", "mode": "0777"}); err == nil {
+		map[string]any{"path": "b.txt", "content": "x", "mode": "0777"}); err == nil {
 		t.Fatal("an arbitrary mode must be rejected")
 	}
 }
@@ -267,9 +261,6 @@ func TestRegisterAllAttachesAdaptersAndEnables(t *testing.T) {
 	if err := RegisterAll(reg, scopes); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnableAll(reg); err != nil {
-		t.Fatal(err)
-	}
 	for _, name := range []string{"files.read", "files.write", "sys.info"} {
 		c, ok := reg.Get(name)
 		if !ok {
@@ -299,5 +290,42 @@ func TestRegisterAllAttachesAdaptersAndEnables(t *testing.T) {
 	}
 	if c, _ := reg.Get("files.read"); len(c.Scopes) != 1 || c.Scopes[0] != "/tmp/ws" {
 		t.Errorf("files.read scopes = %v", c.Scopes)
+	}
+}
+
+func TestFileToolsRefuseWhatCouldReachPastTheWorkspace(t *testing.T) {
+	ws, outside := workspace(t)
+	if err := os.Symlink(filepath.Join(outside, "created.txt"), filepath.Join(ws, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	write := func(scope, path string) error {
+		_, err := NewFilesWrite().Invoke(context.Background(), registry.Context{Node: "n", Scope: scope},
+			map[string]any{"path": path, "content": "x"})
+		return err
+	}
+	for _, tc := range []struct {
+		scope, path string
+		want        error
+	}{
+		{"", "a.txt", registry.ErrScopeViolation}, // no workspace once meant no limit
+		{ws, "/etc/hosts", registry.ErrInvalidArgument},
+		{ws, "~/x", registry.ErrInvalidArgument},
+		{ws, "dangling", registry.ErrScopeViolation},
+		{ws, ".git/config", registry.ErrScopeViolation},
+		{ws, "sub/.GIT/hooks/pre-commit", registry.ErrScopeViolation},
+	} {
+		err := write(tc.scope, tc.path)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("write %q in %q: err = %v, want %v", tc.path, tc.scope, err, tc.want)
+		}
+		if err != nil && strings.Contains(err.Error(), filepath.Dir(ws)) {
+			t.Errorf("the error reveals a local path: %v", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outside, "created.txt")); err == nil {
+		t.Error("a dangling link created a file outside the workspace")
+	}
+	if err := write(ws, "missing-dir/a.txt"); err == nil || strings.Contains(err.Error(), ws) {
+		t.Errorf("err = %v: must fail without revealing a local path", err)
 	}
 }

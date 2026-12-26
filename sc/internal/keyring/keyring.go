@@ -1,9 +1,8 @@
 // Package keyring stores the node's own secrets on the node.
 //
-// Spec section 11 lists the SC keyring as the home for the pairing key and any
-// job-spawn credentials, and section 8.5 as the place a local control token is
-// minted. Nothing here ever leaves the host: the gateway only ever sees
-// sha256(key) (see protocol.KeyProof).
+// Spec section 11 lists the SC keyring as the home for the node's private key and
+// any job-spawn credentials. Nothing secret here ever leaves the host: the gateway
+// sees the public half of the key and signatures made with it.
 //
 // v1 is a file store. The interface is deliberately the shape an OS keychain
 // backend (Keychain / libsecret / DPAPI) will implement later, so swapping the
@@ -24,13 +23,12 @@ import (
 // Secret names. A closed set, because every one of these is a credential the
 // node is trusted to hold and nobody else.
 const (
-	SecretPairingKey = "pairing_key"
-	SecretControlTok = "control_token"
+	// SecretNodeKey is the node's Ed25519 private key.
+	SecretNodeKey = "node_key"
+	// SecretGatewayKey is the public key of the gateway this node paired with.
+	SecretGatewayKey = "gateway_key"
 	SecretGatewayURL = "gateway_url"
-	SecretNodeID     = "node_id"
-	// SecretPairingConfirmed records that a pair.confirm(accepted) landed, so a
-	// restart does not re-run the pairing handshake.
-	SecretPairingConfirmed = "pairing_confirmed"
+	SecretControlTok = "control_token"
 )
 
 // ErrNotFound is returned by Get when the name is absent.
@@ -63,26 +61,45 @@ func Open(path string) (*Store, error) {
 		return nil, errors.New("keyring: empty path")
 	}
 	s := &Store{path: path, data: map[string]entry{}}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Reload picks up what another process wrote: `sc pair` runs beside the daemon.
+func (s *Store) Reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load()
+}
+
+// load replaces the contents with what is on disk. Caller holds s.mu, or owns s.
+func (s *Store) load() error {
+	if s.path == "" {
+		return nil
+	}
+	path := s.path
 	raw, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if err := json.Unmarshal(raw, &s.data); err != nil {
-			return nil, fmt.Errorf("keyring: parse %s: %w", path, err)
-		}
-		if s.data == nil {
-			s.data = map[string]entry{}
+		data := map[string]entry{}
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return fmt.Errorf("keyring: parse %s: %w", path, err)
 		}
 		if err := checkPerms(path); err != nil {
-			return nil, err
+			return err
 		}
+		s.data = data
 	case errors.Is(err, os.ErrNotExist):
+		s.data = map[string]entry{}
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("keyring: create dir: %w", err)
+			return fmt.Errorf("keyring: create dir: %w", err)
 		}
 	default:
-		return nil, fmt.Errorf("keyring: read %s: %w", path, err)
+		return fmt.Errorf("keyring: read %s: %w", path, err)
 	}
-	return s, nil
+	return nil
 }
 
 // NewMemory returns a store with no backing file. Used by tests and by
@@ -116,6 +133,9 @@ func (s *Store) Set(name, value string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.load(); err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(TimeLayout)
 	created := now
 	if prev, ok := s.data[name]; ok && prev.CreatedAt != "" {
@@ -157,6 +177,9 @@ func (s *Store) Has(name string) bool {
 func (s *Store) Delete(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.load(); err != nil {
+		return err
+	}
 	if _, ok := s.data[name]; !ok {
 		return nil
 	}
@@ -223,16 +246,6 @@ func (s *Store) flushLocked() error {
 	}
 	return nil
 }
-
-// PairingKey returns the stored pairing key, or "" when the node has never
-// paired.
-func (s *Store) PairingKey() string { return s.GetDefault(SecretPairingKey, "") }
-
-// SetPairingKey writes the pairing key.
-func (s *Store) SetPairingKey(key string) error { return s.Set(SecretPairingKey, key) }
-
-// Paired reports whether this node holds a pairing key.
-func (s *Store) Paired() bool { return s.Has(SecretPairingKey) }
 
 // Redacted returns a human-safe description of the store: names only, never
 // values. Used by `scctl status` and the shell UI Status screen.

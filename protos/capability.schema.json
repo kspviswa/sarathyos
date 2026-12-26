@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/capability.schema.json",
   "title": "SC Capability",
-  "description": "Atomic unit of SC behaviour (SARATHY_CLIENTS_SPEC.md section 6).",
+  "description": "One tool a node offers (docs/PROTOCOL.md section 4).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -10,8 +10,8 @@
     "version",
     "kind",
     "risk",
-    "schema",
-    "state"
+    "input",
+    "output"
   ],
   "properties": {
     "name": {
@@ -25,49 +25,56 @@
     "kind": {
       "enum": [
         "tool",
-        "job",
-        "service"
-      ]
+        "job"
+      ],
+      "description": "tool: use tool.call. job: use job.submit."
     },
     "risk": {
       "enum": [
         "auto",
-        "ask",
-        "deny"
-      ]
-    },
-    "schema": {
-      "description": "JSON Schema of the capability arguments (MCP-shaped).",
-      "type": "object"
-    },
-    "scopes": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "default": []
-    },
-    "state": {
-      "enum": [
-        "registered",
-        "enabled",
-        "deprecated",
-        "disabled",
-        "removed"
-      ]
-    },
-    "deprecated_at": {
-      "type": [
-        "string",
-        "null"
+        "ask"
       ],
-      "format": "date-time"
+      "description": "auto runs at once. ask waits for the node's owner unless they already allowed it."
     },
     "title": {
       "type": "string"
     },
     "description": {
       "type": "string"
+    },
+    "input": {
+      "type": "object",
+      "description": "JSON Schema for arguments."
+    },
+    "output": {
+      "type": "object",
+      "description": "JSON Schema for tool.result data or job.status output."
+    },
+    "workspaces": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "description": "Allowed workspace names. Present only when the tool needs one, which makes workspace mandatory in the call."
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "description": "The software behind the tool, as found on the node."
     }
   }
 }

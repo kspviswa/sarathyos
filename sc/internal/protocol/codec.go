@@ -3,7 +3,6 @@ package protocol
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -119,18 +118,11 @@ func NewID() string {
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
 }
 
-// RandomToken returns n bytes of hex randomness (nonces, pairing keys).
+// RandomToken returns n bytes of hex randomness (ids, boot markers).
 func RandomToken(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
 		panic("crypto/rand unavailable: " + err.Error())
 	}
 	return hex.EncodeToString(b)
-}
-
-// KeyProof is what the SC sends at pairing: sha256 hex of the pairing key.
-// The gateway stores only this value, so a DB leak does not yield the key.
-func KeyProof(pairingKey string) string {
-	sum := sha256.Sum256([]byte(pairingKey))
-	return hex.EncodeToString(sum[:])
 }

@@ -2,7 +2,7 @@
 // (SARATHY_CLIENTS_SPEC.md section 8.5): a typed local HTTP API on 127.0.0.1
 // shared by `scctl` and the shell UI.
 //
-// Three rules this package enforces rather than documents:
+// Four rules this package enforces rather than documents:
 //
 //  1. **Loopback only.** The listener is bound to 127.0.0.1 and config refuses
 //     any other bind address. There is no "remote management" mode to misconfigure.
@@ -11,6 +11,9 @@
 //     not a backdoor (spec section 8.4).
 //  3. **No gateway credentials.** Nothing served or accepted here is a gateway
 //     token. The daemon is the only process that holds one.
+//  4. **No other website.** Loopback keeps other machines out, but any page open
+//     in the owner's browser can send requests to 127.0.0.1. Approvals are given
+//     here, so those are refused (see sameOrigin).
 package control
 
 import (
@@ -30,6 +33,7 @@ import (
 
 	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/audit"
+	"sarathyos/sc/internal/core"
 	"sarathyos/sc/ui"
 )
 
@@ -57,37 +61,34 @@ type Logger interface {
 type Backend interface {
 	// Snapshot returns the whole local state (core.Snapshot).
 	Snapshot() map[string]any
-	// Capabilities returns the registry's capability documents.
-	Capabilities() []map[string]any
-	// Allowlist returns the policy rows.
-	Allowlist() []allowlist.Entry
-	// AddAllowlist creates or replaces a row.
-	AddAllowlist(entry allowlist.Entry) error
-	// RemoveAllowlist drops a row.
-	RemoveAllowlist(capability string) error
-	// GrantViews returns every grant for display: the wire document plus the
-	// local state (active/spent/expired/revoked) the schema cannot carry.
-	GrantViews() []map[string]any
-	// AddGrant creates a grant.
-	AddGrant(g allowlist.Grant) (allowlist.Grant, error)
-	// RevokeGrant revokes a grant by id.
-	RevokeGrant(id string) (allowlist.Grant, error)
+	// Tools returns every tool this node knows, on or off.
+	Tools() []map[string]any
+	// ToolErrors lists the owner's tool files that could not be used.
+	ToolErrors() []string
+	// Workspaces lists the configured workspace names.
+	Workspaces() []string
+	// SetTool turns a tool on in the named workspaces, or off.
+	SetTool(name string, on bool, workspaces []string) error
+	// PendingApprovals returns requests waiting for the owner.
+	PendingApprovals() []map[string]any
+	// Decide answers one of them.
+	Decide(id string, d core.Decision) error
+	// Grants returns every standing permission and its state.
+	Grants() []map[string]any
+	// AddGrant lets a tool run without asking.
+	AddGrant(tool, workspace string, d core.Decision) error
+	// RevokeGrant ends one.
+	RevokeGrant(id string) error
 	// Jobs returns the local job table.
 	Jobs(state string) []map[string]any
-	// JobTypes returns the registered job types.
-	JobTypes() map[string]string
 	// Logs tails the audit log.
 	Logs(limit int) ([]audit.Entry, error)
 	// Services returns node-local service descriptors.
 	Services() []map[string]any
-	// PendingApprovals returns in-flight elevation requests.
-	PendingApprovals() []map[string]any
-	// ScopeOf derives the scope a capability call touches.
-	ScopeOf(capability string, args map[string]any) string
-	// StartPairing begins the pairing handshake.
-	StartPairing(ctx context.Context) error
-	// Unpair drops the stored pairing credential.
+	// Unpair forgets the gateway.
 	Unpair() error
+	// RotateKey replaces the node's key.
+	RotateKey() error
 	// ProtocolVersion is the envelope version the daemon speaks.
 	ProtocolVersion() int
 }
@@ -127,7 +128,7 @@ func New(backend Backend, opts Options) (*Server, error) {
 	mux := http.NewServeMux()
 	s.routes(mux)
 	s.http = &http.Server{
-		Handler:           s.withAuth(mux),
+		Handler:           sameOrigin(s.withAuth(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -141,7 +142,32 @@ func isLoopback(host string) bool {
 	case "localhost", "127.0.0.1", "::1":
 		return true
 	}
-	return strings.HasPrefix(host, "127.")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// sameOrigin refuses requests a browser makes on behalf of another site. The Host
+// check defeats DNS rebinding, where a hostile name resolves to 127.0.0.1 and the
+// page is then "same origin" with itself. Command-line clients send neither
+// header and are unaffected.
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		origin, site := r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site")
+		foreign := (origin != "" && origin != "http://"+r.Host) ||
+			(strings.HasPrefix(r.URL.Path, "/api/") && site != "" && site != "same-origin" && site != "none")
+		if !isLoopback(host) || foreign {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "requests from other sites are refused"})
+			return
+		}
+		// Without this another site could frame the page and trick a click onto Approve.
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withAuth checks the optional local token. With no token configured, access
@@ -180,22 +206,22 @@ func tokenMatches(r *http.Request, want string) bool {
 
 func (s *Server) routes(mux *http.ServeMux) {
 	// Shell assets. Served from the embedded FS so the binary is self-contained.
-	mux.HandleFunc("/api/health", s.handleHealth)
-	mux.HandleFunc("/api/status", s.handleStatus)
-	mux.HandleFunc("/api/capabilities", s.handleCapabilities)
-	mux.HandleFunc("/api/allowlist", s.handleAllowlist)
-	mux.HandleFunc("/api/allowlist/remove", s.handleAllowlistRemove)
-	mux.HandleFunc("/api/grants", s.handleGrants)
-	mux.HandleFunc("/api/grants/revoke", s.handleGrantRevoke)
-	mux.HandleFunc("/api/jobs", s.handleJobs)
-	mux.HandleFunc("/api/logs", s.handleLogs)
-	mux.HandleFunc("/api/services", s.handleServices)
-	mux.HandleFunc("/api/approvals", s.handleApprovals)
-	mux.HandleFunc("/api/pair", s.handlePair)
-	mux.HandleFunc("/api/unpair", s.handleUnpair)
-	mux.HandleFunc("/api/scope", s.handleScope)
-	mux.HandleFunc("/assets/", s.handleAsset)
-	mux.HandleFunc("/", s.handleShell)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/tools", s.handleTools)
+	mux.HandleFunc("POST /api/tools", s.handleSetTool)
+	mux.HandleFunc("GET /api/approvals", s.handleApprovals)
+	mux.HandleFunc("POST /api/approvals/decide", s.handleDecide)
+	mux.HandleFunc("GET /api/grants", s.handleGrants)
+	mux.HandleFunc("POST /api/grants", s.handleAddGrant)
+	mux.HandleFunc("POST /api/grants/revoke", s.handleGrantRevoke)
+	mux.HandleFunc("GET /api/jobs", s.handleJobs)
+	mux.HandleFunc("GET /api/logs", s.handleLogs)
+	mux.HandleFunc("GET /api/services", s.handleServices)
+	mux.HandleFunc("POST /api/unpair", s.handleUnpair)
+	mux.HandleFunc("POST /api/rotate-key", s.handleRotateKey)
+	mux.HandleFunc("GET /assets/", s.handleAsset)
+	mux.HandleFunc("GET /", s.handleShell)
 }
 
 // Start binds the listener and serves in the background.
@@ -277,138 +303,120 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"capabilities": s.backend.Capabilities(),
+		"tools": s.backend.Tools(), "workspaces": s.backend.Workspaces(), "errors": s.backend.ToolErrors(),
 	})
 }
 
-func (s *Server) handleAllowlist(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		entries := s.backend.Allowlist()
-		docs := make([]map[string]any, 0, len(entries))
-		for _, e := range entries {
-			docs = append(docs, e.Document())
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"allowlist": docs})
-	case http.MethodPost:
-		var req struct {
-			Capability string   `json:"capability"`
-			Scopes     []string `json:"scopes"`
-			Enabled    *bool    `json:"enabled"`
-			Note       string   `json:"note"`
-		}
-		if err := decodeJSON(r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		entry := allowlist.Entry{
-			Capability: req.Capability,
-			Scopes:     req.Scopes,
-			Enabled:    true,
-			Source:     allowlist.SourceUI,
-			Note:       req.Note,
-		}
-		if req.Enabled != nil {
-			entry.Enabled = *req.Enabled
-		}
-		if err := s.backend.AddAllowlist(entry); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	default:
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use GET or POST"))
+func (s *Server) handleSetTool(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name       string   `json:"name"`
+		On         bool     `json:"on"`
+		Workspaces []string `json:"workspaces"`
 	}
+	s.apply(w, r, &req, func() error { return s.backend.SetTool(req.Name, req.On, req.Workspaces) })
 }
 
-func (s *Server) handleAllowlistRemove(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use POST"))
-		return
+func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"approvals": s.backend.PendingApprovals()})
+}
+
+// lasting is how long a permission outlives the request in front of the owner.
+type lasting struct {
+	ForSeconds int64 `json:"for_seconds"`
+	Always     bool  `json:"always"`
+}
+
+const maxGrant = 365 * 24 * time.Hour
+
+func (l lasting) decision(source string) (core.Decision, error) {
+	if source != allowlist.SourceCLI {
+		source = allowlist.SourceUI
 	}
+	d := core.Decision{Approve: true, Always: l.Always, For: time.Duration(l.ForSeconds) * time.Second, Source: source}
+	if l.ForSeconds < 0 || l.ForSeconds > int64(maxGrant/time.Second) {
+		return d, errors.New("for_seconds must be between 0 and one year")
+	}
+	if l.Always && l.ForSeconds > 0 {
+		return d, errors.New("choose a duration or always, not both")
+	}
+	return d, nil
+}
+
+func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Capability string `json:"capability"`
+		ID      string `json:"id"`
+		Approve *bool  `json:"approve"`
+		Source  string `json:"source"`
+		lasting
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	s.apply(w, r, &req, func() error {
+		if req.Approve == nil {
+			return errors.New("approve must be true or false")
+		}
+		d, err := req.decision(req.Source)
+		if err != nil {
+			return err
+		}
+		d.Approve = *req.Approve
+		return s.backend.Decide(req.ID, d)
+	})
+}
+
+func (s *Server) handleGrants(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"grants": s.backend.Grants()})
+}
+
+func (s *Server) handleAddGrant(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tool      string `json:"tool"`
+		Workspace string `json:"workspace"`
+		Source    string `json:"source"`
+		lasting
+	}
+	s.apply(w, r, &req, func() error {
+		d, err := req.decision(req.Source)
+		if err != nil {
+			return err
+		}
+		if !d.Always && d.For == 0 {
+			return errors.New("say how long: a duration or always")
+		}
+		return s.backend.AddGrant(req.Tool, req.Workspace, d)
+	})
+}
+
+func (s *Server) handleGrantRevoke(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.RevokeGrant(req.ID) })
+}
+
+func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
+	s.apply(w, r, &struct{}{}, s.backend.Unpair)
+}
+
+func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
+	s.apply(w, r, &struct{}{}, s.backend.RotateKey)
+}
+
+// apply decodes a request, performs one change and answers.
+func (s *Server) apply(w http.ResponseWriter, r *http.Request, req any, change func() error) {
+	err := decodeJSON(r, req)
+	if err == nil {
+		err = change()
+	}
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if err := s.backend.RemoveAllowlist(req.Capability); err != nil {
-		writeErr(w, http.StatusNotFound, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleGrants(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"grants": s.backend.GrantViews()})
-	case http.MethodPost:
-		var req struct {
-			Capability string `json:"capability"`
-			Scope      string `json:"scope"`
-			Mode       string `json:"mode"`
-			TTL        *int   `json:"ttl"`
-			Source     string `json:"source"`
-			Note       string `json:"note"`
-		}
-		if err := decodeJSON(r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		source := req.Source
-		if source == "" {
-			source = allowlist.SourceUI
-		}
-		g := allowlist.Grant{
-			Capability: req.Capability,
-			Mode:       req.Mode,
-			TTL:        req.TTL,
-			Source:     source,
-		}
-		if req.Scope != "" {
-			sc := req.Scope
-			g.Scope = &sc
-		}
-		created, err := s.backend.AddGrant(g)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": created.Document()})
-	default:
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use GET or POST"))
-	}
-}
-
-func (s *Server) handleGrantRevoke(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use POST"))
-		return
-	}
-	var req struct {
-		ID string `json:"id"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	g, err := s.backend.RevokeGrant(req.ID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": g.Document()})
-}
-
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"jobs":  s.backend.Jobs(r.URL.Query().Get("state")),
-		"types": s.backend.JobTypes(),
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.backend.Jobs(r.URL.Query().Get("state"))})
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -437,51 +445,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"services": s.backend.Services()})
-}
-
-func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"approvals": s.backend.PendingApprovals()})
-}
-
-func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use POST"))
-		return
-	}
-	if err := s.backend.StartPairing(r.Context()); err != nil {
-		writeErr(w, http.StatusConflict, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "pairing"})
-}
-
-func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, errors.New("use POST"))
-		return
-	}
-	if err := s.backend.Unpair(); err != nil {
-		writeErr(w, http.StatusConflict, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// handleScope answers "which scope would this call need". The shell UI and
-// scctl use it to explain a needs_approval before it is raised.
-func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Capability string         `json:"capability"`
-		Arguments  map[string]any `json:"arguments"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"capability": req.Capability,
-		"scope":      s.backend.ScopeOf(req.Capability, req.Arguments),
-	})
 }
 
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {

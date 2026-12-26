@@ -1,9 +1,8 @@
 // Package jobs is the SC-side job manager.
 //
-// It implements spec section 7: the local job table, the A2A state machine the SC
-// reports against, and the executor for `run` templates (spec section 7.1). `sdd`
-// has no executor yet. The SC never decides a job's final state; it records the
-// transition it observed and the gateway ledger owns the outcome (section 5.4).
+// It implements spec section 7 and docs/DESIGN.md section 2: the local job table,
+// the A2A state machine the SC reports against, the fixed commands a node offers,
+// and the executor that runs them.
 package jobs
 
 import (
@@ -27,27 +26,9 @@ const (
 	StateCanceled      = "canceled"
 )
 
-// Job types registered on this node (spec section 7.1). A registered type without
-// an executor is accepted, moved to `submitted`, and reported as having no runner
-// bound. That is honest — pretending to run `sdd` would be the worst possible
-// outcome for a node that is supposed to be a deterministic executor.
-const (
-	TypeSDD = "sdd"
-	TypeRun = "run"
-	TypeSvc = "svc"
-)
-
-// knownTypes is the closed set. An unknown job type is a protocol error, not a
-// free-form shell invocation.
-var knownTypes = map[string]string{
-	TypeSDD: "SDD job (opencode headless in a workspace) — runner not bound in this build",
-	TypeRun: "Typed job template — runs a pre-registered command in a workspace",
-	TypeSvc: "Service bring-up — handled by svcproxy in this build",
-}
-
 // transitions is the A2A state machine. Terminal states have no outbound edge.
 var transitions = map[string][]string{
-	StateSubmitted:     {StateRunning, StateCanceled, StateFailed},
+	StateSubmitted:     {StateRunning, StateInputRequired, StateCanceled, StateFailed},
 	StateRunning:       {StateInputRequired, StateCompleted, StateFailed, StateCanceled},
 	StateInputRequired: {StateRunning, StateCanceled, StateFailed},
 	StateCompleted:     {},
@@ -73,32 +54,33 @@ func CanTransition(from, to string) bool {
 
 // Job is a local job record.
 type Job struct {
-	ID        string `json:"id"`
-	Type      string `json:"type"`
-	Node      string `json:"node"`
-	Workspace string `json:"workspace,omitempty"`
-	State     string `json:"state"`
-	Progress  int    `json:"progress"`
-	Message   string `json:"message,omitempty"`
-	Created   string `json:"created_at"`
-	Updated   string `json:"updated_at"`
-	// Runner reports whether an executor is bound for this job type.
-	Runner string `json:"runner"`
+	ID        string
+	Tool      string
+	Node      string
+	Workspace string
+	State     string
+	Message   string
+	// Code and Output are the machine-readable half of a terminal state. They are
+	// kept so a repeated request can be answered without running anything again.
+	Code    string
+	Output  map[string]any
+	Created string
+	Updated string
 }
 
 // Document renders the job for the shell UI Jobs table and `scctl jobs --json`.
 func (j Job) Document() map[string]any {
 	return map[string]any{
 		"id":         j.ID,
-		"type":       j.Type,
+		"tool":       j.Tool,
 		"node":       j.Node,
 		"workspace":  j.Workspace,
 		"state":      j.State,
-		"progress":   j.Progress,
 		"message":    j.Message,
+		"code":       j.Code,
+		"output":     j.Output,
 		"created_at": j.Created,
 		"updated_at": j.Updated,
-		"runner":     j.Runner,
 	}
 }
 
@@ -116,10 +98,10 @@ type Manager struct {
 	now   func() time.Time
 }
 
-// NewManager builds the table. limit bounds retained history (0 = default 200).
+// NewManager builds the table. limit bounds retained history (0 = default 1000).
 func NewManager(node string, limit int) *Manager {
 	if limit <= 0 {
-		limit = 200
+		limit = 1000
 	}
 	return &Manager{
 		node:  node,
@@ -129,39 +111,15 @@ func NewManager(node string, limit int) *Manager {
 	}
 }
 
-// Types lists the registered job types with their one-line description.
-func (m *Manager) Types() map[string]string {
-	out := make(map[string]string, len(knownTypes))
-	for k, v := range knownTypes {
-		out[k] = v
-	}
-	return out
-}
-
 // Submit accepts a job into `submitted`.
-func (m *Manager) Submit(id, jobType, workspace string) (Job, error) {
+func (m *Manager) Submit(id, tool, workspace string) (Job, error) {
 	if id == "" {
 		return Job{}, errors.New("jobs: submit needs a job_id")
 	}
-	desc, known := knownTypes[jobType]
-	if !known {
-		return Job{}, fmt.Errorf("jobs: unknown job type %q (registered: %s)", jobType, typeList())
-	}
 	now := m.now().Format(TimeLayout)
 	j := Job{
-		ID:        id,
-		Type:      jobType,
-		Node:      m.node,
-		Workspace: workspace,
-		State:     StateSubmitted,
-		// Message carries the runner status from the moment the job exists, so the
-		// local table and the job.status frame the gateway receives say the same
-		// thing. A job whose message is only populated on the first transition
-		// shows an empty cell in `scctl jobs` and the shell until it moves.
-		Message: desc,
-		Created: now,
-		Updated: now,
-		Runner:  desc,
+		ID: id, Tool: tool, Node: m.node, Workspace: workspace,
+		State: StateSubmitted, Created: now, Updated: now,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -174,10 +132,8 @@ func (m *Manager) Submit(id, jobType, workspace string) (Job, error) {
 	return j, nil
 }
 
-// Advance moves a job to a new state, rejecting illegal transitions. The SC
-// records evidence; the ledger decides. An illegal transition is returned as an
-// error so the caller can report it rather than silently corrupting the table.
-func (m *Manager) Advance(id, state string, progress int, message string) (Job, error) {
+// Advance moves a job to a new state, rejecting illegal transitions.
+func (m *Manager) Advance(id, state, message, code string, output map[string]any) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
@@ -187,12 +143,9 @@ func (m *Manager) Advance(id, state string, progress int, message string) (Job, 
 	if !CanTransition(j.State, state) {
 		return Job{}, fmt.Errorf("jobs: %s cannot go %s → %s", id, j.State, state)
 	}
-	j.State = state
-	if progress >= 0 {
-		j.Progress = progress
-	}
-	if message != "" {
-		j.Message = message
+	j.State, j.Message, j.Code = state, message, code
+	if output != nil {
+		j.Output = output
 	}
 	j.Updated = m.now().Format(TimeLayout)
 	m.jobs[id] = j
@@ -226,53 +179,21 @@ func (m *Manager) List(state string) []Job {
 	return out
 }
 
-// Counts summarises the table by state, for the shell UI header.
-func (m *Manager) Counts() map[string]int {
-	out := map[string]int{}
-	for _, s := range []string{
-		StateSubmitted, StateRunning, StateInputRequired,
-		StateCompleted, StateFailed, StateCanceled,
-	} {
-		out[s] = 0
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, j := range m.jobs {
-		out[j.State]++
-	}
-	return out
-}
-
-// RunnerBound reports whether a job type has an executor in this build.
-func RunnerBound(jobType string) bool {
-	_, known := knownTypes[jobType]
-	return known && jobType != TypeSDD
-}
-
-// evictLocked trims the oldest entries past the retention limit. Caller holds
-// the write lock.
+// evictLocked drops the oldest finished jobs past the retention limit. Unfinished
+// ones always stay: forgetting one would let a repeated job_id run it twice.
 func (m *Manager) evictLocked() {
-	for len(m.order) > m.limit {
-		oldest := m.order[0]
-		m.order = m.order[1:]
-		if j, ok := m.jobs[oldest]; ok && Terminal(j.State) {
-			delete(m.jobs, oldest)
+	excess := len(m.order) - m.limit
+	if excess <= 0 {
+		return
+	}
+	keep := m.order[:0]
+	for _, id := range m.order {
+		if excess > 0 && Terminal(m.jobs[id].State) {
+			delete(m.jobs, id)
+			excess--
+			continue
 		}
+		keep = append(keep, id)
 	}
-}
-
-func typeList() string {
-	keys := make([]string, 0, len(knownTypes))
-	for k := range knownTypes {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := ""
-	for i, k := range keys {
-		if i > 0 {
-			out += ", "
-		}
-		out += k
-	}
-	return out
+	m.order = keep
 }

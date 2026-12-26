@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/envelope.schema.json",
   "title": "SC Protocol Envelope",
-  "description": "Versioned wire envelope (SARATHY_CLIENTS_SPEC.md section 5.2).",
+  "description": "Every frame is one of these (docs/PROTOCOL.md section 2).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,24 +15,23 @@
   ],
   "properties": {
     "v": {
-      "const": 1
+      "const": 2
     },
     "type": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_]*)*$",
+      "pattern": "^[a-z]+\\.?[a-z]*$",
       "maxLength": 100
     },
     "id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 200,
-      "description": "Message id; correlation id for replies."
+      "description": "Message id. A reply uses re:<id of the request>."
     },
     "node": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 200,
-      "description": "Originating node id."
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "The node this connection belongs to, in both directions."
     },
     "ts": {
       "type": "string",

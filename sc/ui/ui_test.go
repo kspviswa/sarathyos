@@ -29,15 +29,15 @@ func TestAllShellAssetsAreEmbedded(t *testing.T) {
 
 func TestShellHasEverySpecScreen(t *testing.T) {
 	js := read(t, "app.js")
-	// Job spec section F names the five v1 screens explicitly.
+	// Approvals are answered here, so losing that screen would leave requests stuck.
 	for _, screen := range []string{
-		"Status", "Capabilities", "Allowlist & Grants", "Jobs", "Logs",
+		"Status", "Approvals", "Tools", "Grants", "Jobs", "Logs",
 	} {
 		if !strings.Contains(js, screen) {
 			t.Errorf("shell is missing the %q screen", screen)
 		}
 	}
-	for _, id := range []string{"status", "capabilities", "policy", "jobs", "logs"} {
+	for _, id := range []string{"status", "approvals", "tools", "grants", "jobs", "logs"} {
 		if !strings.Contains(js, `id: "`+id+`"`) {
 			t.Errorf("no route for screen %q", id)
 		}

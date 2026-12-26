@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/messages/job.cancel.payload.schema.json",
   "title": "job.cancel",
-  "description": "Gateway -> SC cancel a running job (spec 5.3).",
+  "description": "Stop a job. Answered by job.status.",
   "type": "object",
   "additionalProperties": false,
   "required": [

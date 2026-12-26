@@ -17,7 +17,7 @@ import (
 // RegistryVersion must match protos/registry.json. A mismatch means the SC
 // binary and the checked-out schemas disagree; refusing to start is safer than
 // speaking a protocol we cannot validate.
-const RegistryVersion = 1
+const RegistryVersion = 2
 
 // Direction of a message relative to the SC.
 const (
@@ -31,7 +31,6 @@ type registryFile struct {
 	Envelope        string           `json:"envelope"`
 	Dispatch        string           `json:"dispatch"`
 	Capability      string           `json:"capability"`
-	Grant           string           `json:"grant"`
 	Messages        map[string]entry `json:"messages"`
 }
 
@@ -47,7 +46,6 @@ type Registry struct {
 	version    int
 	dispatch   *jsonschema.Schema
 	capability *jsonschema.Schema
-	grant      *jsonschema.Schema
 
 	mu       sync.RWMutex
 	types    map[MessageType]entry
@@ -92,7 +90,7 @@ func FindProtosDir() (string, error) {
 		}
 	}
 	return "", errors.New(
-		"protos/ not found: set SC_PROTOS_DIR or run from inside the sarathy_clients_workspace tree")
+		"protos/ not found: set SC_PROTOS_DIR or run from inside the sarathyos checkout")
 }
 
 func protosAt(dir string) (bool, error) {
@@ -170,9 +168,6 @@ func LoadRegistry(dir string) (*Registry, error) {
 	}
 	if reg.capability, err = compiler.Compile(rf.Capability); err != nil {
 		return nil, fmt.Errorf("compile %s: %w", rf.Capability, err)
-	}
-	if reg.grant, err = compiler.Compile(rf.Grant); err != nil {
-		return nil, fmt.Errorf("compile %s: %w", rf.Grant, err)
 	}
 
 	for name, e := range rf.Messages {
@@ -305,18 +300,10 @@ func (r *Registry) Validate(e Envelope) error {
 	return r.ValidateBytes(raw)
 }
 
-// ValidatePayloadObject validates a bare capability or grant document.
+// ValidateCapability validates a bare capability document.
 func (r *Registry) ValidateCapability(doc any) error {
 	if err := r.capability.Validate(doc); err != nil {
 		return fmt.Errorf("invalid capability: %s", flatten(err))
-	}
-	return nil
-}
-
-// ValidateGrantObject validates a bare grant document.
-func (r *Registry) ValidateGrant(doc any) error {
-	if err := r.grant.Validate(doc); err != nil {
-		return fmt.Errorf("invalid grant: %s", flatten(err))
 	}
 	return nil
 }

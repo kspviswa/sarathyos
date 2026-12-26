@@ -7,10 +7,9 @@
 //	 allowlist — enforcement lives on the SC."
 //
 // So nothing in this package reads a "policy" from the wire. Entries and grants
-// arrive from three local sources only: config.yaml (node owner), the local
-// control surface / scctl / shell UI (same OS user), and the approval response
-// that Viswa decided. A tool.call payload cannot create, widen or revoke
-// anything here; the worst it can do is ask, which is answered off-band.
+// arrive only through the local control surface (scctl, the shell UI), used by
+// the node's owner. A tool.call payload cannot create, widen or revoke anything
+// here; the worst it can do is ask, which is answered at the node.
 //
 // Decision vocabulary (mapped onto tool.result codes by the core):
 //
@@ -64,14 +63,11 @@ const (
 	ModePerpetual = "perpetual" // until explicitly revoked
 )
 
-// Grant sources (spec section 6.2: grants are created only by Viswa, via UI,
-// Telegram, or pairing-time defaults).
+// Grant sources: which local surface the owner used.
 const (
-	SourceUI       = "ui"
-	SourceTelegram = "telegram"
-	SourcePairing  = "pairing"
-	SourceCLI      = "cli"
-	SourcePolicy   = "policy"
+	SourceUI     = "ui"
+	SourceCLI    = "cli"
+	SourcePolicy = "policy"
 )
 
 // Entry is one allowlist row: capability + the scopes it may touch.
@@ -198,6 +194,9 @@ type Request struct {
 	CallID     string
 	JobID      string
 	Actor      string
+	// Approval is the id of the approval the owner gave for exactly this call. It
+	// stands in for a grant and nothing else: every other rule still applies.
+	Approval string
 }
 
 // Decision is the engine's answer. Code is one of the Code* constants;
@@ -210,9 +209,6 @@ type Decision struct {
 	Scope string
 	// Grant is the grant that permitted the call, if any.
 	Grant *Grant
-	// SuggestedGrant is what approval.request should offer Viswa. Present only
-	// on CodeNeedsApproval.
-	SuggestedGrant map[string]any
 	// EffectiveScopes are the scopes the call may use.
 	EffectiveScopes []string
 }
@@ -313,7 +309,11 @@ func (e *Engine) SetAllowlist(entry Entry) error {
 		return fmt.Errorf(
 			"allowlist: %s is risk=deny and can never be allowlisted (spec 6.1)", entry.Capability)
 	}
-	if len(cap.Scopes) == 0 && len(entry.Scopes) > 0 {
+	if cap.NeedsWorkspace && len(cap.Scopes) == 0 {
+		return fmt.Errorf("%s works inside a workspace and none is configured; add one under workspaces: in config.yaml",
+			entry.Capability)
+	}
+	if !cap.NeedsWorkspace && len(entry.Scopes) > 0 {
 		return fmt.Errorf(
 			"allowlist: %s declares no scopes, so a scoped row would demand a scope "+
 				"for a call that has no resource; leave the scopes empty", entry.Capability)
@@ -370,7 +370,7 @@ func (e *Engine) AllowlistFor(capability string) (Entry, bool) {
 }
 
 // AddGrant creates a grant. The caller must be a local authority: the control
-// surface, config, or an approval.response the SC itself correlated.
+// surface, or the owner answering a waiting request.
 func (e *Engine) AddGrant(g Grant) (Grant, error) {
 	if g.Capability == "" {
 		return Grant{}, errors.New("grant: needs a capability")
@@ -443,7 +443,7 @@ func validMode(m string) bool {
 
 func validSource(s string) bool {
 	switch s {
-	case SourceUI, SourceTelegram, SourcePairing, SourceCLI, SourcePolicy:
+	case SourceUI, SourceCLI, SourcePolicy:
 		return true
 	}
 	return false
@@ -557,59 +557,6 @@ func (e *Engine) Consume(id string) error {
 	return e.persist()
 }
 
-// ApplyApprovalResponse turns an approval.response into a grant and reports
-// whether a grant was created.
-//
-// This is the resume path of the elevation pipeline: the SC receives the
-// decision, validates it, and *it* persists the grant. The gateway cannot mint
-// a grant on the SC's behalf; it can only carry Viswa's signed-off decision.
-//
-// jobID is the job the SC itself raised the approval for. The wire grant has no
-// job field, so a mode=task grant is bound here or it could never match.
-func (e *Engine) ApplyApprovalResponse(env protocol.ApprovalResponsePayload, sessionID, jobID string) (Grant, error) {
-	switch env.Decision {
-	case protocol.DecisionApprove:
-	case protocol.DecisionDeny, protocol.DecisionExpire:
-		return Grant{}, fmt.Errorf("approval %s denied (%s)", env.ID, env.Decision)
-	default:
-		return Grant{}, fmt.Errorf("approval %s has unknown decision %q", env.ID, env.Decision)
-	}
-	if env.Grant == nil {
-		return Grant{}, fmt.Errorf("approval %s approved but carried no grant", env.ID)
-	}
-	g := Grant{}
-	raw, err := json.Marshal(env.Grant)
-	if err != nil {
-		return Grant{}, fmt.Errorf("approval %s: encode grant: %w", env.ID, err)
-	}
-	if err := json.Unmarshal(raw, &g); err != nil {
-		return Grant{}, fmt.Errorf("approval %s: decode grant: %w", env.ID, err)
-	}
-	if g.Source == "" {
-		// A decision relayed through Telegram is, by definition, Telegram's
-		// authority — never "policy", which would hide the human in the audit
-		// trail.
-		g.Source = SourceTelegram
-	}
-	if env.DecidedBy != "" {
-		g.Note = appendNote(g.Note, "decided_by="+env.DecidedBy)
-	}
-	if g.Mode == ModeSession && sessionID != "" {
-		g.session = sessionID
-	}
-	if g.Mode == ModeTask {
-		g.JobID = jobID
-	}
-	return e.AddGrant(g)
-}
-
-func appendNote(existing, extra string) string {
-	if existing == "" {
-		return extra
-	}
-	return existing + "; " + extra
-}
-
 // Evaluate is the enforcement point. Every capability invocation in the SC goes
 // through exactly this function; there is no second path.
 func (e *Engine) Evaluate(req Request) Decision {
@@ -645,48 +592,36 @@ func (e *Engine) Evaluate(req Request) Decision {
 		}
 	}
 
-	entry, allowlisted := e.AllowlistFor(cap.Name)
-
-	// A capability that declares no scopes is unscoped: there is no resource to
-	// be inside of. An allowlist row cannot conjure one — that would make a
-	// host-fact call demand a scope, which is nonsense — so the ceiling stays
-	// empty and the scope check below is skipped.
-	scoped := len(cap.Scopes) > 0
-
-	// Scope resolution order: capability's declared scopes are the ceiling, the
-	// allowlist row narrows within them, a grant narrows further still.
-	ceiling := cap.Scopes
-	if scoped && allowlisted && len(entry.Scopes) > 0 {
-		ceiling = entry.Scopes
+	// Off means refused, for every risk class. Asking the owner about a tool they
+	// have not turned on would let a caller nag it open.
+	entry, _ := e.AllowlistFor(cap.Name)
+	if !entry.Enabled {
+		return Decision{
+			Code:   CodeDisabled,
+			Reason: fmt.Sprintf("%s is not turned on for this node", cap.Name),
+		}
 	}
 
-	// 1. `auto`: allowlisted + in scope → allow, no grant needed.
+	// Location is settled before consent, so no grant or approval can reach
+	// outside a workspace the owner turned the tool on for.
+	ceiling := cap.Scopes
+	if cap.NeedsWorkspace {
+		if len(entry.Scopes) > 0 {
+			ceiling = entry.Scopes
+		}
+		if req.Scope == "" || !scopeCovered(ceiling, req.Scope) {
+			return Decision{
+				Code:   CodeScopeViolation,
+				Reason: fmt.Sprintf("%s is not turned on for that location", cap.Name),
+			}
+		}
+	}
+
+	// 1. `auto`: turned on and in scope is enough.
 	if cap.Risk == RiskAuto {
-		if !allowlisted || !entry.Enabled {
-			return e.needsApproval(cap, req, now,
-				fmt.Sprintf("%s is risk=auto but is not in this node's allowlist", cap.Name))
-		}
-		if !scoped {
-			// Unscoped auto capability (e.g. sys.info): nothing to match.
-			return Decision{Code: CodeAllow, Reason: "auto capability, allowlisted", EffectiveScopes: nil}
-		}
-		if req.Scope == "" {
-			return Decision{
-				Code:   CodeScopeViolation,
-				Reason: fmt.Sprintf("%s requires a scoped resource but none was supplied", cap.Name),
-			}
-		}
-		if !scopeCovered(ceiling, req.Scope) {
-			return Decision{
-				Code:   CodeScopeViolation,
-				Reason: fmt.Sprintf("%s is outside this node's allowlist scopes", cap.Name),
-			}
-		}
 		return Decision{
-			Code:            CodeAllow,
-			Reason:          "auto capability within allowlist scopes",
-			Scope:           req.Scope,
-			EffectiveScopes: ceiling,
+			Code: CodeAllow, Reason: "auto tool, turned on by the owner",
+			Scope: req.Scope, EffectiveScopes: ceiling,
 		}
 	}
 
@@ -695,6 +630,13 @@ func (e *Engine) Evaluate(req Request) Decision {
 		return Decision{
 			Code:   CodeDenied,
 			Reason: fmt.Sprintf("capability %s has unknown risk class %q", cap.Name, cap.Risk),
+		}
+	}
+
+	if req.Approval != "" {
+		return Decision{
+			Code: CodeAllow, Reason: "approved at the node (" + req.Approval + ")",
+			Scope: req.Scope, EffectiveScopes: ceiling,
 		}
 	}
 
@@ -721,37 +663,12 @@ func (e *Engine) Evaluate(req Request) Decision {
 		return d
 	}
 
-	reason := fmt.Sprintf("%s is risk=ask and has no active grant", cap.Name)
-	if !allowlisted || !entry.Enabled {
-		reason += "; it is also not in this node's allowlist"
-	}
-	return e.needsApproval(cap, req, now, reason)
-}
-
-// needsApproval builds the elevation decision. The suggested grant is a
-// one-shot by default: the narrowest thing that unblocks the current call. Viswa
-// can always grant longer from the Telegram picker.
-func (e *Engine) needsApproval(cap registry.Capability, req Request, now time.Time, reason string) Decision {
-	scopes := cap.Scopes
-	d := Decision{
+	return Decision{
 		Code:            CodeNeedsApproval,
-		Reason:          reason,
+		Reason:          fmt.Sprintf("%s needs the owner's approval at the node", cap.Name),
 		Scope:           req.Scope,
-		EffectiveScopes: scopes,
+		EffectiveScopes: ceiling,
 	}
-	g := Grant{
-		Capability: cap.Name,
-		Node:       e.opts.Node,
-		Mode:       ModeOne,
-		Source:     SourceTelegram,
-		Created:    now.Format(TimeLayout),
-	}
-	if req.Scope != "" {
-		s := req.Scope
-		g.Scope = &s
-	}
-	d.SuggestedGrant = g.Document()
-	return d
 }
 
 // matchGrant finds the best live grant for a request: narrowest scope first,
@@ -868,26 +785,6 @@ func narrow(ceiling []string, grantScope string) []string {
 // comparison Evaluate uses. Exported so the job path does not grow its own.
 func Contains(scope, resource string) bool { return scopeCovered([]string{scope}, resource) }
 
-// CoveringScope returns the declared scope that contains resource.
-//
-// Evaluate answers needs_approval for an ungranted `ask` capability before it
-// looks at the resource, and treats "no scopes declared" as unscoped. Neither is
-// right for a job's workspace: outside every scope is a refusal no human should
-// be prompted about, and a node with no workspaces has nowhere to run anything.
-func (e *Engine) CoveringScope(capability, resource string) (string, bool) {
-	cap, ok := e.reg.Get(capability)
-	if !ok || resource == "" {
-		return "", false
-	}
-	for _, s := range cap.Scopes {
-		if Contains(s, resource) {
-			root, err := resolve(s)
-			return root, err == nil
-		}
-	}
-	return "", false
-}
-
 // scopeCovered reports whether resource falls inside any of the scopes.
 //
 // Both sides are cleaned and, when they exist, symlink-resolved, so a scope of
@@ -981,7 +878,7 @@ func (e *Engine) summary(now time.Time) map[string]any {
 			active++
 		}
 	}
-	source := "seeded from config.yaml at first boot"
+	source := "new: nothing is turned on yet"
 	if e.loadedAt != "" {
 		source = "loaded from " + e.opts.StatePath
 	}
@@ -1119,11 +1016,18 @@ func (e *Engine) Load() error {
 		if !ok || cap.Risk == RiskDeny {
 			continue // narrow on load: drop what this build cannot honour
 		}
-		scopes, err := narrowScopes(cap.Scopes, entry.Scopes)
-		if err != nil {
-			scopes = nil // a scope the build no longer permits is not inherited
+		// Keep the workspaces that still exist. When none do, the row is turned
+		// off: an empty list means "every workspace", so leaving it on would widen.
+		var kept []string
+		for _, s := range entry.Scopes {
+			if ok, err := narrowScopes(cap.Scopes, []string{s}); err == nil && len(cap.Scopes) > 0 {
+				kept = append(kept, ok...)
+			}
 		}
-		entry.Scopes = scopes
+		if len(kept) == 0 && len(entry.Scopes) > 0 {
+			entry.Enabled = false
+		}
+		entry.Scopes = kept
 		if entry.Source == "" {
 			entry.Source = SourcePolicy
 		}

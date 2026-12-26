@@ -2,35 +2,42 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/registry.json",
   "title": "SC Schema Registry",
-  "description": "Single source of truth for the SC wire protocol. Both the Go SC and the Python gateway load this file and validate against it.",
-  "registry_version": 1,
+  "description": "Entry point for the SC wire protocol. Both ends load this file.",
+  "registry_version": 2,
   "envelope": "envelope.schema.json",
   "dispatch": "messages.schema.json",
   "capability": "capability.schema.json",
-  "grant": "grant.schema.json",
   "messages": {
     "approval.request": {
       "schema": "messages/approval.request.payload.schema.json",
-      "direction": "both"
+      "direction": "sc->gateway"
     },
-    "approval.response": {
-      "schema": "messages/approval.response.payload.schema.json",
-      "direction": "both"
+    "approval.update": {
+      "schema": "messages/approval.update.payload.schema.json",
+      "direction": "sc->gateway"
+    },
+    "auth.challenge": {
+      "schema": "messages/auth.challenge.payload.schema.json",
+      "direction": "gateway->sc"
+    },
+    "auth.hello": {
+      "schema": "messages/auth.hello.payload.schema.json",
+      "direction": "sc->gateway"
+    },
+    "auth.proof": {
+      "schema": "messages/auth.proof.payload.schema.json",
+      "direction": "sc->gateway"
+    },
+    "auth.result": {
+      "schema": "messages/auth.result.payload.schema.json",
+      "direction": "gateway->sc"
     },
     "capability.update": {
       "schema": "messages/capability.update.payload.schema.json",
-      "direction": "both"
+      "direction": "sc->gateway"
     },
     "heartbeat": {
       "schema": "messages/heartbeat.payload.schema.json",
-      "direction": "sc->gateway"
-    },
-    "hello": {
-      "schema": "messages/hello.payload.schema.json",
-      "direction": "sc->gateway"
-    },
-    "job.artifact": {
-      "schema": "messages/job.artifact.payload.schema.json",
       "direction": "sc->gateway"
     },
     "job.cancel": {
@@ -49,44 +56,12 @@
       "schema": "messages/job.submit.payload.schema.json",
       "direction": "gateway->sc"
     },
-    "node.add": {
-      "schema": "messages/node.add.payload.schema.json",
-      "direction": "both"
-    },
-    "node.list": {
-      "schema": "messages/node.list.payload.schema.json",
-      "direction": "both"
-    },
-    "node.revoke": {
-      "schema": "messages/node.revoke.payload.schema.json",
-      "direction": "both"
-    },
-    "pair.confirm": {
-      "schema": "messages/pair.confirm.payload.schema.json",
-      "direction": "gateway->sc"
-    },
-    "pair.request": {
-      "schema": "messages/pair.request.payload.schema.json",
-      "direction": "sc->gateway"
-    },
-    "svc.proxy": {
-      "schema": "messages/svc.proxy.payload.schema.json",
-      "direction": "gateway->sc"
-    },
-    "svc.register": {
-      "schema": "messages/svc.register.payload.schema.json",
-      "direction": "gateway->sc"
-    },
     "tool.call": {
       "schema": "messages/tool.call.payload.schema.json",
       "direction": "gateway->sc"
     },
     "tool.result": {
       "schema": "messages/tool.result.payload.schema.json",
-      "direction": "both"
-    },
-    "tool.stream": {
-      "schema": "messages/tool.stream.payload.schema.json",
       "direction": "sc->gateway"
     }
   }

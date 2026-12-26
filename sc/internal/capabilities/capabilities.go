@@ -39,14 +39,14 @@ func FilesRead(scopes []string) registry.Capability {
 		Kind:        registry.KindTool,
 		Risk:        registry.RiskAuto,
 		Title:       "Read a file",
-		Description: "Read the contents of a file inside one of this node's configured workspace scopes.",
-		Scopes:      scopes,
+		Description: "Read the contents of a file inside a workspace.",
+		Scopes:      scopes, NeedsWorkspace: true,
 		Schema: map[string]any{
 			"properties": map[string]any{
 				"path": map[string]any{
 					"type":        "string",
 					"minLength":   1,
-					"description": "Absolute or ~-relative path inside an allowlisted scope.",
+					"description": "Path relative to the workspace.",
 				},
 				"max_bytes": map[string]any{
 					"type":        "integer",
@@ -58,6 +58,10 @@ func FilesRead(scopes []string) registry.Capability {
 			},
 			"required": []any{"path"},
 		},
+		Output: output(map[string]any{
+			"path": "string", "size_bytes": "integer", "bytes_read": "integer", "truncated": "boolean",
+			"encoding": "string", "content": "string", "modified": "string",
+		}),
 	}
 }
 
@@ -70,13 +74,14 @@ func FilesWrite(scopes []string) registry.Capability {
 		Kind:        registry.KindTool,
 		Risk:        registry.RiskAsk,
 		Title:       "Write a file",
-		Description: "Create or overwrite a file inside one of this node's configured workspace scopes. Requires a grant or an approval.",
-		Scopes:      scopes,
+		Description: "Create or overwrite a file inside a workspace. ",
+		Scopes:      scopes, NeedsWorkspace: true,
 		Schema: map[string]any{
 			"properties": map[string]any{
 				"path": map[string]any{
-					"type":      "string",
-					"minLength": 1,
+					"type":        "string",
+					"minLength":   1,
+					"description": "Path relative to the workspace.",
 				},
 				"content": map[string]any{
 					"type": "string",
@@ -94,7 +99,19 @@ func FilesWrite(scopes []string) registry.Capability {
 			},
 			"required": []any{"path", "content"},
 		},
+		Output: output(map[string]any{
+			"path": "string", "bytes_written": "integer", "append": "boolean", "mode": "string",
+		}),
 	}
+}
+
+// output builds an object schema from field name to JSON type.
+func output(fields map[string]any) map[string]any {
+	props := make(map[string]any, len(fields))
+	for name, typ := range fields {
+		props[name] = map[string]any{"type": typ}
+	}
+	return map[string]any{"type": "object", "properties": props}
 }
 
 // SysInfo returns the sys.info capability definition.
@@ -116,6 +133,11 @@ func SysInfo() registry.Capability {
 				},
 			},
 		},
+		Output: output(map[string]any{
+			"node": "string", "hostname": "string", "platform": "string", "arch": "string",
+			"go_version": "string", "num_cpu": "integer", "uptime_s": "integer",
+			"checked_at": "string", "env_names": "array",
+		}),
 	}
 }
 
@@ -138,7 +160,7 @@ func (a *FilesReadAdapter) Invoke(_ context.Context, ctx registry.Context, args 
 		}
 		limit = v
 	}
-	target, err := a.resolve(ctx, path)
+	target, err := resolveScoped(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +169,7 @@ func (a *FilesReadAdapter) Invoke(_ context.Context, ctx registry.Context, args 
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", registry.ErrNotFound, path)
 		}
-		return nil, err
+		return nil, pathless(err)
 	}
 	if st.IsDir() {
 		return nil, fmt.Errorf("%w: %s is a directory; this capability reads files only",
@@ -158,7 +180,7 @@ func (a *FilesReadAdapter) Invoke(_ context.Context, ctx registry.Context, args 
 	}
 	f, err := os.Open(target)
 	if err != nil {
-		return nil, err
+		return nil, pathless(err)
 	}
 	defer f.Close()
 
@@ -171,7 +193,7 @@ func (a *FilesReadAdapter) Invoke(_ context.Context, ctx registry.Context, args 
 	}
 	truncated := int64(n) < st.Size()
 	return map[string]any{
-		"path":       target,
+		"path":       filepath.Clean(path),
 		"size_bytes": st.Size(),
 		"bytes_read": n,
 		"truncated":  truncated,
@@ -179,14 +201,6 @@ func (a *FilesReadAdapter) Invoke(_ context.Context, ctx registry.Context, args 
 		"content":    string(buf[:n]),
 		"modified":   st.ModTime().UTC().Format(time.RFC3339),
 	}, nil
-}
-
-// resolve applies the local scope check. It uses ctx.Scope — the scope the
-// engine authorised — plus, when the capability declares scopes, the same
-// containment test the engine already ran. Both are re-done here so a future
-// adapter cannot accidentally skip the check.
-func (a *FilesReadAdapter) resolve(ctx registry.Context, path string) (string, error) {
-	return resolveScoped(ctx, path)
 }
 
 // FilesWriteAdapter implements files.write.
@@ -224,6 +238,14 @@ func (a *FilesWriteAdapter) Invoke(_ context.Context, ctx registry.Context, args
 	if err != nil {
 		return nil, err
 	}
+	// A repository's .git holds config and hooks that git executes, so writing
+	// there would turn a file write into running a command.
+	for _, part := range strings.Split(target, string(filepath.Separator)) {
+		if strings.EqualFold(part, ".git") {
+			return nil, fmt.Errorf("%w: %s is inside a .git folder, which is never writable remotely",
+				registry.ErrScopeViolation, path)
+		}
+	}
 	flags := os.O_WRONLY | os.O_CREATE
 	if appendMode {
 		flags |= os.O_APPEND
@@ -232,7 +254,7 @@ func (a *FilesWriteAdapter) Invoke(_ context.Context, ctx registry.Context, args
 	}
 	f, err := os.OpenFile(target, flags, mode)
 	if err != nil {
-		return nil, err
+		return nil, pathless(err)
 	}
 	written, err := f.WriteString(content)
 	if cerr := f.Close(); err == nil {
@@ -242,7 +264,7 @@ func (a *FilesWriteAdapter) Invoke(_ context.Context, ctx registry.Context, args
 		return nil, err
 	}
 	return map[string]any{
-		"path":          target,
+		"path":          filepath.Clean(path),
 		"bytes_written": written,
 		"append":        appendMode,
 		"mode":          fmt.Sprintf("%04o", mode),
@@ -283,32 +305,35 @@ func (a *SysInfoAdapter) Invoke(_ context.Context, ctx registry.Context, args ma
 	return doc, nil
 }
 
-// resolveScoped expands and verifies a caller-supplied path against the scope
-// the engine authorised for this call.
+// pathless strips the absolute path os errors carry; the caller only knows
+// workspace names.
+func pathless(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
+// resolveScoped turns a workspace-relative path into a real one and verifies it
+// is still inside the workspace once symlinks are followed.
 func resolveScoped(ctx registry.Context, path string) (string, error) {
-	expanded, err := expandHome(path)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", registry.ErrInvalidArgument, err)
+	if ctx.Scope == "" {
+		return "", fmt.Errorf("%w: no workspace was authorised for this call", registry.ErrScopeViolation)
 	}
-	abs, err := filepath.Abs(expanded)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", registry.ErrInvalidArgument, err)
+	if filepath.IsAbs(path) || path == "~" || strings.HasPrefix(path, "~/") {
+		return "", fmt.Errorf("%w: %s must be relative to the workspace", registry.ErrInvalidArgument, path)
 	}
-	// Symlink-resolve the deepest existing ancestor: writing through a symlink
-	// that points out of scope must fail, and lstat-only checks miss it.
-	resolved, err := resolveDeepest(abs)
+	scope, err := resolveDeepest(ctx.Scope)
 	if err != nil {
 		return "", err
 	}
-	if ctx.Scope != "" {
-		scope, err := resolveDeepest(ctx.Scope)
-		if err != nil {
-			return "", fmt.Errorf("%w: %v", registry.ErrScopeViolation, err)
-		}
-		if resolved != scope && !strings.HasPrefix(resolved, scope+string(filepath.Separator)) {
-			return "", fmt.Errorf("%w: %s is outside the authorised scope %s",
-				registry.ErrScopeViolation, path, ctx.Scope)
-		}
+	resolved, err := resolveDeepest(filepath.Join(scope, path))
+	if err != nil {
+		return "", err
+	}
+	if resolved != scope && !strings.HasPrefix(resolved, scope+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: %s is outside the workspace", registry.ErrScopeViolation, path)
 	}
 	return resolved, nil
 }
@@ -319,6 +344,10 @@ func resolveDeepest(abs string) (string, error) {
 		if resolved, err := filepath.EvalSymlinks(probe); err == nil {
 			rest := strings.TrimPrefix(abs, probe)
 			return filepath.Clean(filepath.Join(resolved, rest)), nil
+		} else if st, lerr := os.Lstat(probe); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+			// A dangling link: opening it with O_CREATE would create its target,
+			// wherever that is, so it cannot be treated as "not there yet".
+			return "", fmt.Errorf("%w: a symlink in the path points nowhere", registry.ErrScopeViolation)
 		}
 		parent := filepath.Dir(probe)
 		if parent == probe {
@@ -326,20 +355,6 @@ func resolveDeepest(abs string) (string, error) {
 		}
 		probe = parent
 	}
-}
-
-func expandHome(p string) (string, error) {
-	if p == "~" || strings.HasPrefix(p, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		if p == "~" {
-			return home, nil
-		}
-		return filepath.Join(home, strings.TrimPrefix(p, "~/")), nil
-	}
-	return p, nil
 }
 
 func requireString(args map[string]any, key string) (string, error) {
@@ -402,19 +417,7 @@ func RegisterAll(reg *registry.Registry, scopes []string) error {
 		if err := reg.Attach(binding.name, binding.adapter); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// EnableAll enables every capability that is not risk=deny. deny is not present
-// in the compiled-in set today; the branch exists so that adding one later
-// cannot accidentally make it callable.
-func EnableAll(reg *registry.Registry) error {
-	for _, c := range reg.List() {
-		if c.Risk == registry.RiskDeny {
-			continue
-		}
-		if err := reg.SetState(c.Name, registry.StateEnabled); err != nil {
+		if err := reg.SetState(binding.name, registry.StateEnabled); err != nil {
 			return err
 		}
 	}

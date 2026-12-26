@@ -31,8 +31,8 @@ func TestMissingFileYieldsUsableDefaults(t *testing.T) {
 	if !cfg.Control.Enabled {
 		t.Error("the control surface should be on by default: it is the only management path")
 	}
-	if len(cfg.Scopes) != 0 {
-		t.Errorf("a fresh node must have no scopes, got %v", cfg.Scopes)
+	if len(cfg.Workspaces) != 0 {
+		t.Errorf("a fresh node must expose no folder, got %v", cfg.Workspaces)
 	}
 }
 
@@ -50,17 +50,13 @@ control:
   host: 127.0.0.1
   port: 9999
   token: local-token
-scopes:
-  - ~/ws
-  - /tmp/shared
+workspaces:
+  app: ~/ws/app
+  shared: /tmp/shared
 services:
   - name: searxng
     port: 8888
     type: http
-policy:
-  default_risk: ask
-  auto_grant_on_pair:
-    - files.read
 paths:
   data_dir: "~/.sarathyos"
 logging:
@@ -82,18 +78,11 @@ logging:
 	if cfg.Control.Port != 9999 || cfg.Control.Token != "local-token" {
 		t.Errorf("control = %+v", cfg.Control)
 	}
-	scopes, err := cfg.ScopeList()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(scopes) != 2 || !strings.HasSuffix(scopes[0], "/ws") || scopes[0] == "~/ws" {
-		t.Errorf("scopes = %v (must be expanded)", scopes)
+	if app := cfg.Workspaces["app"]; !filepath.IsAbs(app) || !strings.HasSuffix(app, "/ws/app") {
+		t.Errorf("workspaces = %v (~ must be expanded)", cfg.Workspaces)
 	}
 	if len(cfg.Services) != 1 || cfg.Services[0].Name != "searxng" {
 		t.Errorf("services = %+v", cfg.Services)
-	}
-	if len(cfg.Policy.AutoGrantOnPair) != 1 {
-		t.Errorf("auto_grant_on_pair = %v", cfg.Policy.AutoGrantOnPair)
 	}
 	if !strings.HasPrefix(cfg.Paths.AuditLog, os.Getenv("HOME")) {
 		t.Errorf("audit log path not expanded: %q", cfg.Paths.AuditLog)
@@ -137,13 +126,6 @@ func TestControlHostMustBeLoopback(t *testing.T) {
 		if _, err := Load(path); err != nil {
 			t.Errorf("loopback host %q should be accepted: %v", host, err)
 		}
-	}
-}
-
-func TestInvalidRiskIsRejected(t *testing.T) {
-	path := writeConfig(t, "policy:\n  default_risk: whatever\n")
-	if _, err := Load(path); err == nil {
-		t.Fatal("an unknown risk class must be rejected")
 	}
 }
 
@@ -194,5 +176,52 @@ func TestParseErrorIsReported(t *testing.T) {
 	path := writeConfig(t, "node:\n\tid: oops\n  name: broken\n")
 	if _, err := Load(path); err == nil {
 		t.Fatal("malformed YAML must be an error, not a silent default")
+	}
+}
+
+// A workspace that reaches the daemon's own folder would let a remote file tool
+// read the node's key or rewrite its policy.
+func TestWorkspaceMayNotReachTheClientsOwnFiles(t *testing.T) {
+	root := t.TempDir()
+	data, project := filepath.Join(root, "home", "data"), filepath.Join(root, "home", "project")
+	for _, d := range []string{data, project} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "home"), link); err != nil {
+		t.Fatal(err)
+	}
+	for path, ok := range map[string]bool{
+		project: true, data: false, filepath.Join(data, "sub"): false, filepath.Join(root, "home"): false,
+		link: false, "/": false, "relative/dir": false,
+	} {
+		_, err := Load(writeConfig(t, "paths: {data_dir: \""+data+"\"}\nworkspaces: {app: \""+path+"\"}\n"))
+		if (err == nil) != ok {
+			t.Errorf("workspace %s: err = %v, want ok=%v", path, err, ok)
+		}
+	}
+}
+
+func TestUnencryptedGatewayNeedsAnExplicitChoice(t *testing.T) {
+	for body, ok := range map[string]bool{
+		"{url: \"ws://127.0.0.1:1/sc\"}":                          true,
+		"{url: \"ws://localhost:1/sc\"}":                          true,
+		"{url: \"wss://gw.example/sc\"}":                          true,
+		"{url: \"ws://100.64.0.1:1/sc\"}":                         false,
+		"{url: \"ws://localhost.evil.example/sc\"}":               false,
+		"{url: \"ws://100.64.0.1:1/sc\", allow_insecure: true}":   true,
+		"{url: \"http://100.64.0.1:1/sc\", allow_insecure: true}": false,
+	} {
+		if _, err := Load(writeConfig(t, "gateway: "+body+"\n")); (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok=%v", body, err, ok)
+		}
+	}
+}
+
+func TestMisspelledSettingsAreRefused(t *testing.T) {
+	if _, err := Load(writeConfig(t, "scopes: [/tmp]\n")); err == nil || !strings.Contains(err.Error(), "scopes") {
+		t.Fatalf("an unknown setting must be named, not ignored: %v", err)
 	}
 }

@@ -1,17 +1,11 @@
-// Command sc is the Sarathy Client daemon.
+// Command sc is the Sarathy Client: the daemon, pairing, and the owner's commands.
 //
-// It dials OUT to the gateway, holds the local control surface for scctl and the
-// shell UI, and enforces the allowlist/grant policy on every capability call
-// (SARATHY_CLIENTS_SPEC.md sections 5, 6, 8).
-//
-// Subcommands:
-//
-//	sc pair [--gateway ws://...]   run the pairing handshake and print the key
-//	sc run [--config path]         run the daemon
-//	sc version                     print build and schema versions
+// The daemon dials OUT to the gateway, serves the local control surface on
+// 127.0.0.1, and enforces the owner's policy on every call (docs/DESIGN.md).
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -21,6 +15,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +28,8 @@ import (
 	"sarathyos/sc/internal/config"
 	"sarathyos/sc/internal/control"
 	"sarathyos/sc/internal/core"
+	"sarathyos/sc/internal/ctl"
+	"sarathyos/sc/internal/identity"
 	"sarathyos/sc/internal/jobs"
 	"sarathyos/sc/internal/keyring"
 	"sarathyos/sc/internal/protocol"
@@ -50,14 +48,16 @@ func main() {
 		err = runCommand(os.Args[2:])
 	case "pair":
 		err = pairCommand(os.Args[2:])
+	case "unpair":
+		err = unpairCommand(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Printf("sc %s (envelope v%d, schema registry v%d)\n",
 			core.Version, protocol.Version, protocol.RegistryVersion)
 	case "help", "--help", "-h":
 		usage(os.Stdout)
 	default:
-		usage(os.Stderr)
-		os.Exit(2)
+		// Everything else manages the running daemon.
+		err = ctl.Run("sc", os.Args[1:])
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sc: %v\n", err)
@@ -66,30 +66,29 @@ func main() {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `sc — Sarathy Client daemon
+	fmt.Fprint(w, `sc: Sarathy Client
 
-usage:
-  sc run    [--config path] [--gateway URL] [--foreground]   run the daemon
-  sc pair   [--config path] [--gateway URL] [--code KEY]     pair with a gateway
+  sc pair    [--gateway URL] [--wait 1h]   join a gateway
+  sc run                                   run the client
+  sc unpair                                forget the gateway
   sc version
 
-The daemon listens only on 127.0.0.1 for scctl and the shell UI, and only ever
-dials out to the gateway.
+  These three also take --config, --data-dir.
+
 `)
+	fmt.Fprint(w, ctl.Commands)
 }
 
 type commonFlags struct {
 	configPath string
 	gateway    string
 	dataDir    string
-	printJSON  bool
 }
 
 func addCommon(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.configPath, "config", "", "path to config.yaml (default: <data-dir>/config.yaml)")
 	fs.StringVar(&f.gateway, "gateway", "", "override gateway.url")
 	fs.StringVar(&f.dataDir, "data-dir", "", "override paths.data_dir")
-	fs.BoolVar(&f.printJSON, "json", false, "print machine-readable output")
 }
 
 // loadConfig resolves the config path, applying flag overrides on top.
@@ -127,6 +126,7 @@ func loadConfig(f commonFlags) (config.Config, string, error) {
 		cfg.Paths.AuditLog = filepath.Join(expanded, "audit.log")
 		cfg.Paths.Keyring = filepath.Join(expanded, "keyring.json")
 		cfg.Paths.State = filepath.Join(expanded, "state.json")
+		cfg.Paths.Tools = filepath.Join(expanded, "tools.d")
 	}
 	if f.gateway != "" {
 		cfg.Gateway.URL = f.gateway
@@ -137,6 +137,10 @@ func loadConfig(f commonFlags) (config.Config, string, error) {
 	if env := os.Getenv("SC_CONTROL_TOKEN"); env != "" {
 		cfg.Control.Token = env
 	}
+	// Overrides were applied after Load checked the file, so check them too.
+	if err := cfg.Normalize(); err != nil {
+		return config.Config{}, path, err
+	}
 	return cfg, path, nil
 }
 
@@ -145,88 +149,138 @@ func loadConfig(f commonFlags) (config.Config, string, error) {
 // daemon owns every long-lived component and implements control.Backend, so the
 // control surface reads and mutates the same state the engine enforces on.
 type daemon struct {
-	cfg     config.Config
-	cfgPath string
-	log     *slog.Logger
+	cfg config.Config
+	log *slog.Logger
 
-	reg   *registry.Registry
-	pol   *allowlist.Engine
-	aud   *audit.Log
-	jobs  *jobs.Manager
-	svc   *svcproxy.Registry
-	keys  *keyring.Store
-	core  *core.Core
-	codec *protocol.Codec
-	ctl   *control.Server
+	reg        *registry.Registry
+	pol        *allowlist.Engine
+	aud        *audit.Log
+	jobs       *jobs.Manager
+	svc        *svcproxy.Registry
+	keys       *keyring.Store
+	id         *identity.Identity
+	core       *core.Core
+	codec      *protocol.Codec
+	ctl        *control.Server
+	toolErrors []string
+	custom     map[string]bool
 
-	mu        sync.Mutex
-	unpairing bool
+	mu       sync.Mutex
+	stopLink context.CancelFunc
 }
 
-func (d *daemon) Snapshot() map[string]any                  { return d.core.Snapshot() }
-func (d *daemon) Capabilities() []map[string]any            { return d.reg.Documents() }
-func (d *daemon) Allowlist() []allowlist.Entry              { return d.pol.Allowlist() }
-func (d *daemon) GrantViews() []map[string]any              { return d.pol.GrantViews() }
-func (d *daemon) Logs(limit int) ([]audit.Entry, error)     { return d.aud.Tail(limit) }
-func (d *daemon) PendingApprovals() []map[string]any        { return d.core.PendingApprovals() }
-func (d *daemon) ScopeOf(c string, a map[string]any) string { return core.ScopeOf(c, a) }
-func (d *daemon) ProtocolVersion() int                      { return protocol.Version }
+func (d *daemon) Snapshot() map[string]any              { return d.core.Snapshot() }
+func (d *daemon) Logs(limit int) ([]audit.Entry, error) { return d.aud.Tail(limit) }
+func (d *daemon) PendingApprovals() []map[string]any    { return d.core.PendingApprovals() }
+func (d *daemon) ProtocolVersion() int                  { return protocol.Version }
+func (d *daemon) ToolErrors() []string                  { return d.toolErrors }
 
-func (d *daemon) AddAllowlist(entry allowlist.Entry) error {
-	if entry.Enabled {
-		entry.Source = allowlist.SourceUI
+func (d *daemon) Decide(id string, dec core.Decision) error { return d.core.Decide(id, dec) }
+
+func (d *daemon) Workspaces() []string {
+	out := make([]string, 0, len(d.cfg.Workspaces))
+	for name := range d.cfg.Workspaces {
+		out = append(out, name)
 	}
-	if err := d.pol.SetAllowlist(entry); err != nil {
-		return err
-	}
-	d.recordPolicy("allowlist.add", entry.Capability, "", entry.Note)
-	return nil
+	sort.Strings(out)
+	return out
 }
 
-func (d *daemon) RemoveAllowlist(capability string) error {
-	if err := d.pol.RemoveAllowlist(capability); err != nil {
-		return err
+func (d *daemon) Tools() []map[string]any {
+	list := d.reg.List()
+	out := make([]map[string]any, 0, len(list))
+	for _, c := range list {
+		entry, _ := d.pol.AllowlistFor(c.Name)
+		out = append(out, map[string]any{
+			"name": c.Name, "title": c.Title, "description": c.Description, "risk": c.Risk,
+			"installed": c.State == registry.StateEnabled, "on": entry.Enabled,
+			"needs_workspace": c.NeedsWorkspace, "workspaces": d.core.WorkspaceNames(entry.Scopes),
+			"software": c.Provider, "software_version": c.ProviderVersion, "custom": d.custom[c.Name],
+		})
 	}
-	d.recordPolicy("allowlist.remove", capability, "", "")
-	return nil
+	return out
 }
 
-func (d *daemon) AddGrant(g allowlist.Grant) (allowlist.Grant, error) {
-	if g.Source == "" {
-		g.Source = allowlist.SourceUI
+// SetTool turns a tool on in the named workspaces, or off, and tells the gateway.
+func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
+	c, ok := d.reg.Get(name)
+	if !ok {
+		return fmt.Errorf("no tool named %q", name)
 	}
-	created, err := d.pol.AddGrant(g)
-	if err != nil {
-		return allowlist.Grant{}, err
-	}
-	scope := ""
-	if created.Scope != nil {
-		scope = *created.Scope
+	detail := "tool turned off"
+	if !on {
+		if entry, _ := d.pol.AllowlistFor(name); !entry.Enabled {
+			return nil
+		}
+		if err := d.pol.RemoveAllowlist(name); err != nil {
+			return err
+		}
+	} else {
+		if c.State != registry.StateEnabled {
+			return fmt.Errorf("%s needs software that was not found on this machine", name)
+		}
+		if !c.NeedsWorkspace && len(workspaces) > 0 {
+			return fmt.Errorf("%s does not take a workspace", name)
+		}
+		// Written out even for "all of them", so a workspace added to the config
+		// later is not opened to tools turned on before it existed.
+		if c.NeedsWorkspace && len(workspaces) == 0 {
+			workspaces = d.Workspaces()
+		}
+		paths := make([]string, 0, len(workspaces))
+		for _, w := range workspaces {
+			path, ok := d.cfg.Workspaces[w]
+			if !ok {
+				return fmt.Errorf("no workspace named %q", w)
+			}
+			paths = append(paths, path)
+		}
+		if err := d.pol.SetAllowlist(allowlist.Entry{
+			Capability: name, Scopes: paths, Enabled: true, Source: allowlist.SourceUI,
+		}); err != nil {
+			return err
+		}
+		detail = "tool turned on"
 	}
 	_ = d.aud.Record(audit.Entry{
-		Action: audit.ActionGrantCreate, Outcome: audit.OutcomeOK, Actor: "local",
-		Capability: created.Capability, Scope: scope,
-		Detail: fmt.Sprintf("grant %s created via the local control surface (mode=%s)",
-			created.ID, created.Mode),
+		Action: audit.ActionCapability, Outcome: audit.OutcomeOK, Actor: "owner",
+		Capability: name, Scope: strings.Join(workspaces, ","), Detail: detail,
 	})
-	return created, nil
+	// Offline is fine: every login sends the full list.
+	if err := d.core.Announce(context.Background()); err != nil {
+		d.log.Debug("tool list not sent", "err", err)
+	}
+	return nil
 }
 
-func (d *daemon) RevokeGrant(id string) (allowlist.Grant, error) {
+func (d *daemon) Grants() []map[string]any {
+	views := d.pol.GrantViews()
+	for _, g := range views {
+		g["tool"] = g["capability"]
+		g["workspace"] = ""
+		if scope, ok := g["scope"].(*string); ok && scope != nil {
+			g["workspace"] = strings.Join(d.core.WorkspaceNames([]string{*scope}), ",")
+		}
+		delete(g, "capability")
+		delete(g, "scope")
+	}
+	return views
+}
+
+func (d *daemon) AddGrant(tool, workspace string, dec core.Decision) error {
+	_, err := d.core.Grant(tool, workspace, dec)
+	return err
+}
+
+func (d *daemon) RevokeGrant(id string) error {
 	g, err := d.pol.RevokeGrant(id)
 	if err != nil {
-		return allowlist.Grant{}, err
+		return err
 	}
-	scope := ""
-	if g.Scope != nil {
-		scope = *g.Scope
-	}
-	_ = d.aud.Record(audit.Entry{
-		Action: audit.ActionGrantRevoke, Outcome: audit.OutcomeOK, Actor: "local",
-		Capability: g.Capability, Scope: scope,
-		Detail: fmt.Sprintf("grant %s revoked via the local control surface", id),
+	return d.aud.Record(audit.Entry{
+		Action: audit.ActionGrantRevoke, Outcome: audit.OutcomeOK, Actor: "owner",
+		Capability: g.Capability, Detail: "grant " + id + " revoked",
 	})
-	return g, nil
 }
 
 func (d *daemon) Jobs(state string) []map[string]any {
@@ -238,79 +292,44 @@ func (d *daemon) Jobs(state string) []map[string]any {
 	return out
 }
 
-func (d *daemon) JobTypes() map[string]string { return d.jobs.Types() }
-
-// Services returns every node-local service the config declares, plus its
-// exposed and running flags.
-//
-// Declared-but-not-exposed services are included on purpose: "this node has a
-// searxng it has not advertised" is exactly what an operator needs to see, and
-// hiding it would make the fleet view lie by omission.
+// Services returns what services: declares. They are shown to the owner only;
+// offering them to the gateway is ToDo.md T3.
 func (d *daemon) Services() []map[string]any {
-	exposed := map[string]svcproxy.Descriptor{}
-	for _, s := range d.svc.Refresh() {
-		exposed[s.Name] = s
-	}
 	known := d.svc.Known()
 	out := make([]map[string]any, 0, len(known))
 	for _, s := range known {
-		doc := s.Document()
-		doc["registered"] = false
-		doc["running"] = false
-		if live, ok := exposed[s.Name]; ok {
-			doc["registered"] = live.Registered
-			doc["running"] = live.Running
-		}
-		out = append(out, doc)
+		out = append(out, s.Document())
 	}
 	return out
 }
 
-func (d *daemon) StartPairing(ctx context.Context) error {
-	d.mu.Lock()
-	d.unpairing = true
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		d.unpairing = false
-		d.mu.Unlock()
-	}()
-	if err := d.keys.Delete(keyring.SecretPairingKey); err != nil {
-		return err
-	}
-	d.core.SetPairKey("")
-	d.core.SetPaired(false)
-	return d.core.StartPairing(ctx)
-}
-
 func (d *daemon) Unpair() error {
-	d.mu.Lock()
-	d.unpairing = false
-	d.mu.Unlock()
-	if err := d.keys.Delete(keyring.SecretPairingKey); err != nil {
+	if err := d.id.Forget(); err != nil {
 		return err
 	}
-	d.core.SetPairKey("")
-	d.core.SetPaired(false)
-	return d.aud.Record(audit.Entry{
-		Action: audit.ActionPairResult, Outcome: audit.OutcomeBlocked, Actor: "local",
-		Detail: "pairing credential removed from the local keyring",
-	})
+	d.dropLink()
+	d.core.NoteUnpaired()
+	return nil
 }
 
-func (d *daemon) recordPolicy(action, capability, scope, note string) {
-	_ = d.aud.Record(audit.Entry{
-		Action: audit.ActionDeny, Outcome: audit.OutcomeOK, Actor: "local",
-		Capability: capability, Scope: scope,
-		Detail: action + " via the local control surface" + orNote(note),
-	})
-}
-
-func orNote(note string) string {
-	if strings.TrimSpace(note) == "" {
-		return ""
+// RotateKey replaces the node key and reconnects, which is when the gateway
+// learns the new one.
+func (d *daemon) RotateKey() error {
+	if err := d.id.Rotate(); err != nil {
+		return err
 	}
-	return ": " + note
+	d.dropLink()
+	return d.aud.Record(audit.Entry{
+		Action: audit.ActionConnection, Outcome: audit.OutcomeOK, Actor: "owner", Detail: "node key replaced",
+	})
+}
+
+func (d *daemon) dropLink() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopLink != nil {
+		d.stopLink()
+	}
 }
 
 // runCommand boots the daemon.
@@ -321,18 +340,17 @@ func runCommand(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, cfgPath, err := loadConfig(f)
+	cfg, _, err := loadConfig(f)
 	if err != nil {
 		return err
 	}
-	d, err := newDaemon(cfg, cfgPath)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	d, err := newDaemon(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer d.close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	// The link has its own lifetime so it is still up when running jobs are
 	// stopped below; otherwise the gateway would show them running forever.
@@ -354,109 +372,69 @@ func runCommand(args []string) error {
 	return nil
 }
 
-func newDaemon(cfg config.Config, cfgPath string) (*daemon, error) {
+func newDaemon(ctx context.Context, cfg config.Config) (*daemon, error) {
 	logger := newLogger(cfg)
-	d := &daemon{cfg: cfg, cfgPath: cfgPath, log: logger}
+	d := &daemon{cfg: cfg, log: logger, custom: map[string]bool{}, toolErrors: []string{}}
 
-	scopes, err := cfg.ScopeList()
-	if err != nil {
-		return nil, err
+	scopes := make([]string, 0, len(cfg.Workspaces))
+	for _, name := range d.Workspaces() {
+		scopes = append(scopes, cfg.Workspaces[name])
 	}
-
 	reg := registry.New()
 	if err := capabilities.RegisterAll(reg, scopes); err != nil {
 		return nil, fmt.Errorf("register capabilities: %w", err)
 	}
-	templates, err := jobs.RegisterTemplates(reg, scopes, jobs.DefaultTemplates())
-	if err != nil {
-		return nil, err
+	custom, customErrs := jobs.LoadCustom(cfg.Paths.Tools)
+	templates, regErrs := jobs.RegisterTemplates(reg, scopes,
+		append(jobs.DefaultTemplates(), custom...), jobs.Detect(ctx, jobs.KnownSoftware))
+	for _, err := range append(customErrs, regErrs...) {
+		logger.Error("a tool was left out", "err", err)
+		d.toolErrors = append(d.toolErrors, err.Error())
 	}
-	if err := capabilities.EnableAll(reg); err != nil {
-		return nil, fmt.Errorf("enable capabilities: %w", err)
+	for _, t := range custom {
+		d.custom[t.Name] = true
 	}
 	d.reg = reg
 
-	keys, err := keyring.Open(cfg.Paths.Keyring)
-	if err != nil {
+	var err error
+	if d.keys, err = keyring.Open(cfg.Paths.Keyring); err != nil {
 		return nil, err
 	}
-	d.keys = keys
-
-	aud, err := audit.Open(cfg.Paths.AuditLog, audit.Options{Node: cfg.Node.ID})
-	if err != nil {
+	d.id = identity.New(cfg.Node.ID, d.keys)
+	if d.aud, err = audit.Open(cfg.Paths.AuditLog, audit.Options{Node: cfg.Node.ID}); err != nil {
 		return nil, err
 	}
-	d.aud = aud
-
-	pol := allowlist.New(reg, allowlist.Options{
-		Node:            cfg.Node.ID,
-		StatePath:       cfg.Paths.State,
-		RegistryVersion: protocol.RegistryVersion,
+	// Nothing is turned on for the owner: an empty policy is the only default that
+	// exposes nothing they did not choose.
+	d.pol = allowlist.New(reg, allowlist.Options{
+		Node: cfg.Node.ID, StatePath: cfg.Paths.State, RegistryVersion: protocol.RegistryVersion,
 	})
-	if err := pol.LoadError(); err != nil {
-		return nil, fmt.Errorf(
-			"policy state is unreadable; refusing to start: %w", err)
+	if err := d.pol.LoadError(); err != nil {
+		return nil, fmt.Errorf("policy state is unreadable; refusing to start: %w", err)
 	}
-	// Seed the allowlist from config on first boot only: a persisted state file
-	// is the node owner's later word and must win over the config file.
-	if !pol.Loaded() {
-		// Seed only the read-only surface, and only with scopes for capabilities
-		// that actually take one: a scoped allowlist row for an unscoped
-		// capability (sys.info) is meaningless, and the engine rejects it for
-		// exactly that reason. A default allowlist is itself a privilege grant,
-		// so it is deliberately the smallest useful one.
-		for _, capName := range []string{"files.read", "sys.info"} {
-			entry := allowlist.Entry{
-				Capability: capName,
-				Enabled:    true,
-				Source:     allowlist.SourcePolicy,
-				Note:       "seeded from config.yaml at first boot",
-			}
-			if declared, ok := reg.Get(capName); ok && len(declared.Scopes) > 0 {
-				entry.Scopes = scopes
-			}
-			if err := pol.SetAllowlist(entry); err != nil {
-				return nil, fmt.Errorf("seed allowlist: %w", err)
-			}
-		}
-	}
-	d.pol = pol
 
 	d.jobs = jobs.NewManager(cfg.Node.ID, 0)
 	d.svc = svcproxy.New()
 	if err := declareServices(cfg, d.svc); err != nil {
 		return nil, err
 	}
-
 	protoReg, err := protocol.DefaultRegistry()
 	if err != nil {
 		return nil, fmt.Errorf("load schema registry: %w", err)
 	}
 	d.codec = protocol.NewCodec(protoReg, cfg.Node.ID)
 
-	paired := keys.Paired()
-	c, err := core.New(core.Options{
-		Node:              cfg.Node.ID,
-		Name:              cfg.Node.Name,
-		GatewayURL:        cfg.Gateway.URL,
-		Registry:          reg,
-		Policy:            pol,
-		Audit:             aud,
-		Jobs:              d.jobs,
-		Templates:         templates,
-		Services:          d.svc,
-		Logger:            logger,
-		PairingKey:        keys.PairingKey(),
-		Paired:            paired,
-		AutoGrant:         cfg.Policy.AutoGrantOnPair,
-		MaxCallTimeout:    cfg.Gateway.HeartbeatInterval.D() * 4,
+	neutral := filepath.Join(cfg.Paths.DataDir, "run")
+	if err := os.MkdirAll(neutral, 0o700); err != nil {
+		return nil, fmt.Errorf("create %s: %w", neutral, err)
+	}
+	d.core, err = core.New(core.Options{
+		Node: cfg.Node.ID, Name: cfg.Node.Name, GatewayURL: cfg.Gateway.URL,
+		Registry: reg, Policy: d.pol, Audit: d.aud, Jobs: d.jobs, Templates: templates,
+		Workspaces: cfg.Workspaces, NeutralDir: neutral, Logger: logger, Paired: d.id.Paired(),
 		HeartbeatInterval: cfg.Gateway.HeartbeatInterval.D(),
 	})
-	if err != nil {
-		return nil, err
-	}
-	d.core = c
-	return d, nil
+	return d, err
 }
 
 func newLogger(cfg config.Config) *slog.Logger {
@@ -523,25 +501,102 @@ func (d *daemon) start(ctx context.Context) error {
 		d.ctl = ctl
 	}
 
-	client := protocol.NewClient(d.codec, protocol.ClientOptions{
-		URL:               d.cfg.Gateway.URL,
-		HeartbeatInterval: d.cfg.Gateway.HeartbeatInterval.D(),
-		DialTimeout:       d.cfg.Gateway.DialTimeout.D(),
-		Logger:            d.log,
-		OnConnected: func(ctx context.Context) error {
-			d.core.NoteConnected()
-			return d.core.OnConnected(ctx)
-		},
-		OnDisconnected: func() {
-			d.core.NoteDisconnected("gateway link closed")
-		},
-	})
-	d.core.Attach(transport{c: client})
-
-	go client.PingPong(ctx, d.cfg.Gateway.HeartbeatInterval.D())
-	go d.heartbeatLoop(ctx, client)
-	go client.Run(ctx, d.core.Handle)
+	go d.linkLoop(ctx)
 	return nil
+}
+
+// pairingPoll is how often an idle daemon looks for a pairing made by `sc pair`,
+// and a linked one for its removal.
+const pairingPoll = 2 * time.Second
+
+// linkLoop keeps one link up for as long as the node is paired.
+func (d *daemon) linkLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := d.id.Reload(); err != nil {
+			d.log.Error("cannot read the keyring", "err", err)
+		} else if d.id.Paired() {
+			if d.core.State() == core.StateUnpaired {
+				d.core.NotePaired()
+			}
+			d.runLink(ctx)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(pairingPoll):
+		}
+	}
+}
+
+// runLink stays connected until the node is unpaired, its key changes or ctx ends.
+func (d *daemon) runLink(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	d.mu.Lock()
+	d.stopLink = cancel
+	d.mu.Unlock()
+
+	cfg := d.cfg
+	cfg.Gateway.URL = gatewayURL(d.cfg, d.id)
+	if err := cfg.CheckGateway(); err != nil {
+		d.core.NoteError(err)
+		d.log.Error("cannot connect", "err", err)
+		return
+	}
+	client := protocol.NewClient(d.codec, protocol.ClientOptions{
+		URL:               cfg.Gateway.URL,
+		HeartbeatInterval: cfg.Gateway.HeartbeatInterval.D(),
+		DialTimeout:       cfg.Gateway.DialTimeout.D(),
+		Logger:            d.log,
+		Login: func(ctx context.Context, io protocol.FrameIO) error {
+			err := d.id.Login(ctx, io, hello(cfg, d.core.BootID()))
+			if refused := (protocol.ErrRefused{}); errors.As(err, &refused) {
+				d.core.NoteRefused(refused.Error())
+			} else if err != nil {
+				d.core.NoteError(err)
+			}
+			return err
+		},
+		OnRefused:      func(r protocol.ErrRefused) { d.core.NoteRefused(r.Error()) },
+		OnConnected:    d.core.OnConnected,
+		OnDisconnected: d.core.NoteDisconnected,
+	})
+	d.core.Attach(transport{c: client}, cfg.Gateway.URL)
+
+	go client.PingPong(ctx, cfg.Gateway.HeartbeatInterval.D())
+	go d.heartbeatLoop(ctx, client)
+	go func() {
+		// `sc unpair` can also run while the control surface is off.
+		t := time.NewTicker(pairingPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if d.id.Reload() == nil && !d.id.Paired() {
+					cancel()
+					d.core.NoteUnpaired()
+					return
+				}
+			}
+		}
+	}()
+	client.Run(ctx, d.core.Handle)
+}
+
+// gatewayURL prefers an address the owner set explicitly, then the one the node
+// was paired at.
+func gatewayURL(cfg config.Config, id *identity.Identity) string {
+	if pinned := id.GatewayURL(); pinned != "" && cfg.Gateway.URL == config.DefaultGatewayURL {
+		return pinned
+	}
+	return cfg.Gateway.URL
+}
+
+func hello(cfg config.Config, bootID string) protocol.AuthHelloPayload {
+	return protocol.AuthHelloPayload{
+		BootID: bootID, Version: core.Version, Name: cfg.Node.Name, Platform: runtime.GOOS, Arch: runtime.GOARCH,
+	}
 }
 
 // heartbeatLoop paces the 30s health frame (spec section 5.3).
@@ -569,7 +624,7 @@ func (d *daemon) logStartup() {
 		"node", d.cfg.Node.ID,
 		"name", d.cfg.Node.Name,
 		"version", core.Version,
-		"gateway", d.cfg.Gateway.URL,
+		"gateway", gatewayURL(d.cfg, d.id),
 		"heartbeat", d.cfg.Gateway.HeartbeatInterval.D(),
 	)
 	if d.ctl != nil {
@@ -580,14 +635,13 @@ func (d *daemon) logStartup() {
 	} else {
 		d.log.Warn("control surface disabled; scctl and the shell UI are unavailable")
 	}
-	grants := d.pol.Summary()
-	d.log.Info("policy loaded",
-		"allowlist_rows", grants["allowlist"],
-		"grants_active", grants["grants_active"],
-		"scopes", d.cfg.Scopes,
-	)
-	if !d.core.Paired() {
-		d.log.Warn("node is not paired; run 'sc pair' or POST /api/pair when a gateway is reachable")
+	on := len(d.core.Offer())
+	d.log.Info("policy loaded", "tools_on", on, "workspaces", strings.Join(d.Workspaces(), ", "))
+	if on == 0 {
+		d.log.Warn("no tool is turned on yet; see 'sc tools'")
+	}
+	if !d.id.Paired() {
+		d.log.Warn("not paired with a gateway yet; run 'sc pair'")
 	}
 }
 
@@ -614,100 +668,110 @@ func (s slogAdapter) Printf(format string, args ...any) { s.l.Info(fmt.Sprintf(f
 
 // ------------------------------------------------------------------- pairing
 
-// pairCommand runs the pairing handshake as a one-shot foreground command, so an
-// operator can see the outcome without attaching a log tail. It mints the
-// pairing key, prints it, and waits briefly for pair.confirm.
+// pairCommand joins a gateway (docs/PROTOCOL.md section 3.3). It runs beside the
+// daemon, which notices the result by itself.
 func pairCommand(args []string) error {
 	fs := flag.NewFlagSet("sc pair", flag.ContinueOnError)
 	var f commonFlags
-	var code string
-	var waitFor time.Duration
-	fs.StringVar(&code, "code", "", "pairing key to use (default: mint a new one)")
-	fs.DurationVar(&waitFor, "wait", 30*time.Second, "how long to wait for pair.confirm")
+	var wait time.Duration
+	fs.DurationVar(&wait, "wait", time.Hour, "how long to wait to be accepted")
 	addCommon(fs, &f)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, cfgPath, err := loadConfig(f)
+	cfg, _, err := loadConfig(f)
 	if err != nil {
 		return err
 	}
-
-	d, err := newDaemon(cfg, cfgPath)
+	keys, err := keyring.Open(cfg.Paths.Keyring)
 	if err != nil {
 		return err
 	}
-	defer d.close()
-
-	if d.keys.Paired() && code == "" {
-		return fmt.Errorf(
-			"already paired; pass --code to re-pair or run 'scctl unpair' first")
+	id := identity.New(cfg.Node.ID, keys)
+	if id.Paired() {
+		return errors.New("already paired; run 'sc unpair' first")
 	}
-	if code == "" {
-		code = "sc-" + protocol.RandomToken(12)
-	}
-	if err := d.keys.SetPairingKey(code); err != nil {
+	protoReg, err := protocol.DefaultRegistry()
+	if err != nil {
 		return err
 	}
-	d.core.SetPairKey(code)
+	codec := protocol.NewCodec(protoReg, cfg.Node.ID)
 
-	if f.printJSON {
-		fmt.Printf("{\"node\":%q,\"gateway\":%q,\"keyring\":%q}\n",
-			cfg.Node.ID, cfg.Gateway.URL, cfg.Paths.Keyring)
-	} else {
-		fmt.Printf("node     %s\n", cfg.Node.ID)
-		fmt.Printf("gateway  %s\n", cfg.Gateway.URL)
-		fmt.Printf("keyring  %s\n", cfg.Paths.Keyring)
-		fmt.Printf("pair key %s\n", code)
-		fmt.Printf("%s\n", strings.Repeat("-", 60))
-	}
-	fmt.Fprintf(os.Stderr, "pairing with %s (waiting up to %s)...\n", cfg.Gateway.URL, waitFor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	if d.cfg.Control.Enabled {
-		ctl, cerr := control.New(d, control.Options{
-			Addr: d.cfg.ControlAddr(), Token: d.cfg.Control.Token,
-			Version: core.Version, Logger: slogAdapter{d.log},
-		})
-		if cerr == nil {
-			if err := ctl.Start(); err == nil {
-				d.ctl = ctl
-			}
-		}
-	}
-	client := protocol.NewClient(d.codec, protocol.ClientOptions{
-		URL:               cfg.Gateway.URL,
-		DialTimeout:       cfg.Gateway.DialTimeout.D(),
-		Logger:            d.log,
-		ReconnectDisabled: true,
-	})
-	d.core.Attach(transport{c: client})
-
-	done := make(chan error, 1)
-	go func() { done <- client.Run(ctx, d.core.Handle) }()
-
-	deadline := time.NewTimer(waitFor)
-	defer deadline.Stop()
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
+	fmt.Printf("node     %s\ngateway  %s\n", cfg.Node.ID, cfg.Gateway.URL)
+	shown, lastErr := "", ""
+	var key, code string
 	for {
+		err := protocol.LoginOnce(ctx, codec, cfg.Gateway.URL, cfg.Gateway.DialTimeout.D(),
+			func(ctx context.Context, io protocol.FrameIO) error {
+				k, c, err := id.Pair(ctx, io, hello(cfg, "pairing-"+protocol.RandomToken(8)), func(c string) {
+					if c != shown {
+						fmt.Printf("code     %s\n\nWaiting. Accept this node in the gateway's dashboard if it shows the same code.\n", c)
+						shown = c
+					}
+				})
+				key, code = k, c
+				return err
+			})
+		if key != "" {
+			break // accepted, whatever happened to the socket afterwards
+		}
+		if ctx.Err() != nil {
+			return errors.New("not accepted yet; run 'sc pair' again to keep waiting")
+		}
+		if errors.As(err, new(protocol.ErrRefused)) {
+			return err
+		}
+		if err != nil && err.Error() != lastErr {
+			lastErr = err.Error()
+			fmt.Fprintf(os.Stderr, "retrying: %v\n", err)
+		}
 		select {
 		case <-ctx.Done():
-			if d.core.Paired() {
-				return nil
-			}
-			return errors.New("timed out waiting for pair.confirm")
-		case err := <-done:
-			if d.core.Paired() {
-				return nil
-			}
-			return err
-		case <-tick.C:
-			if d.core.Paired() {
-				return nil
-			}
+		case <-time.After(2 * time.Second):
 		}
 	}
+
+	// The gateway accepting this node does not show that it is the right gateway.
+	// Only a person who has seen both codes can say that.
+	fmt.Printf("\nThe gateway accepted this node.\ncode     %s\nDid the dashboard show exactly this code? [y/N] ", code)
+	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+		return errors.New("not paired. If the codes differed, something is between this machine and the gateway; " +
+			"remove this node in the dashboard")
+	}
+	if err := id.Trust(key, cfg.Gateway.URL); err != nil {
+		return err
+	}
+	fmt.Println("Paired. Start the client with 'sc run' if it is not running, then choose tools with 'sc tools'.")
+	return nil
+}
+
+// unpairCommand asks the daemon to forget the gateway, or does it directly when
+// no daemon is running.
+func unpairCommand(args []string) error {
+	fs := flag.NewFlagSet("sc unpair", flag.ContinueOnError)
+	var f commonFlags
+	addCommon(fs, &f)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, err := loadConfig(f)
+	if err != nil {
+		return err
+	}
+	keys, err := keyring.Open(cfg.Paths.Keyring)
+	if err != nil {
+		return err
+	}
+	// A running daemon sees the change within a few seconds and disconnects.
+	if err := identity.New(cfg.Node.ID, keys).Forget(); err != nil {
+		return err
+	}
+	fmt.Println("Unpaired. Remove this node in the gateway's dashboard as well.")
+	return nil
 }

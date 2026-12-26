@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/messages/job.status.payload.schema.json",
   "title": "job.status",
-  "description": "SC -> gateway A2A state transition (spec 5.4).",
+  "description": "Job state. The terminal one carries the output.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,20 +17,32 @@
     "state": {
       "enum": [
         "submitted",
-        "running",
         "input-required",
+        "running",
         "completed",
         "failed",
         "canceled"
       ]
     },
-    "progress": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 1
-    },
     "message": {
       "type": "string"
+    },
+    "code": {
+      "enum": [
+        "needs_approval",
+        "denied",
+        "expired",
+        "not_found",
+        "disabled",
+        "scope_violation",
+        "invalid_arguments",
+        "busy",
+        "internal"
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "Matches the capability's output schema."
     }
   }
 }

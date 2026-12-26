@@ -1,56 +1,85 @@
 package jobs
 
 import (
+	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
-	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/registry"
 )
 
-// CapabilityPrefix namespaces run templates in the capability registry. Each
-// template *is* a registered capability of kind=job, so schema validation, risk,
-// scopes, grants and the fleet view all come from the one policy path that
-// already exists rather than a second one written for jobs.
-const CapabilityPrefix = "run."
-
 // Arg is one position in a template's argument vector. Every Arg yields at most
 // one element, so an argument value can never split into two or reach a shell.
 type Arg struct {
-	// Literal is emitted as is. With Flag set it is emitted only when that
-	// boolean argument is true.
+	// Literal is emitted as is.
 	Literal string
-	Flag    string
+	// Format is text with {input} placeholders, still one element. It is omitted
+	// when an input it names is absent.
+	Format string
 	// Path names a string argument holding a path relative to the workspace. It
 	// is refused if it resolves outside, and omitted when absent.
 	Path string
+	// Flag makes a Literal or Format conditional: emitted only when the named
+	// input is present and not false.
+	Flag string
 }
 
-// Template is one pre-registered command (spec section 7.1, `run`). Templates
-// ship with the SC (spec section 12, question 2): the gateway can name one but
-// cannot define one.
+// Template is one fixed command (docs/DESIGN.md section 2). Templates come from
+// this file or the owner's tools folder. The gateway can name one but cannot
+// define one.
 type Template struct {
-	Name        string
-	Title       string
-	Description string
-	Argv        []Arg
-	Env         []string
-	Schema      map[string]any
-	Risk        string
-	Timeout     time.Duration
+	Name           string
+	Title          string
+	Description    string
+	Argv           []Arg
+	Env            []string
+	Schema         map[string]any
+	Risk           string
+	Timeout        time.Duration
+	NeedsWorkspace bool
+	// Custom marks a tool the owner defined.
+	Custom bool
 }
 
-// Capability returns the capability name this template is registered under.
-func (t Template) Capability() string { return CapabilityPrefix + t.Name }
+// OutputSchema is what every job returns in its final job.status.
+func OutputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"exit_code":    map[string]any{"type": "integer", "description": "The command's exit code, or -1 if it did not exit by itself."},
+			"reason":       map[string]any{"enum": []any{ReasonExited, ReasonSignaled, ReasonTimeout, ReasonCanceled, ReasonSpawnError}},
+			"log_tail":     map[string]any{"type": "string", "description": "The end of the output, stdout and stderr together."},
+			"output_bytes": map[string]any{"type": "integer"},
+			"truncated":    map[string]any{"type": "boolean", "description": "Whether log_tail is only part of the output."},
+			"duration_ms":  map[string]any{"type": "integer"},
+		},
+		"required": []any{"exit_code", "reason", "log_tail", "output_bytes", "truncated", "duration_ms"},
+	}
+}
 
 // Build resolves validated arguments into a spawnable command. workspace must be
 // symlink-resolved and already authorised; scope is the declared root it sits in.
 func (t Template) Build(workspace, scope string, args map[string]any) (Command, error) {
 	argv := make([]string, 0, len(t.Argv))
-	for _, a := range t.Argv {
+	for i, a := range t.Argv {
+		if a.Flag != "" {
+			if v, ok := args[a.Flag]; !ok || v == false {
+				continue
+			}
+		}
 		switch {
+		case i == 0 && strings.HasPrefix(a.Literal, "./"):
+			program := filepath.Join(workspace, a.Literal)
+			if !allowlist.Contains(workspace, program) {
+				return Command{}, fmt.Errorf("%w: %s resolves outside the workspace",
+					registry.ErrScopeViolation, a.Literal)
+			}
+			argv = append(argv, program)
 		case a.Path != "":
 			rel, ok := args[a.Path].(string)
 			if !ok {
@@ -67,9 +96,13 @@ func (t Template) Build(workspace, scope string, args map[string]any) (Command, 
 			// The ./ prefix stops a value from being read as an option or as git
 			// pathspec magic, whatever the schema let through.
 			argv = append(argv, "."+string(filepath.Separator)+filepath.Clean(rel))
-		case a.Flag != "":
-			if on, _ := args[a.Flag].(bool); on {
-				argv = append(argv, a.Literal)
+		case a.Format != "":
+			text, ok, err := fill(a.Format, args)
+			if err != nil {
+				return Command{}, err
+			}
+			if ok {
+				argv = append(argv, text)
 			}
 		default:
 			argv = append(argv, a.Literal)
@@ -80,6 +113,33 @@ func (t Template) Build(workspace, scope string, args map[string]any) (Command, 
 		"GIT_CEILING_DIRECTORIES=" + filepath.Dir(scope),
 	}, t.Env...)
 	return Command{Argv: argv, Dir: workspace, Env: scrubbedEnv(env...), Timeout: t.Timeout}, nil
+}
+
+// fill substitutes inputs into one argument. ok is false when one is absent.
+func fill(format string, args map[string]any) (text string, ok bool, err error) {
+	ok = true
+	text = placeholder.ReplaceAllStringFunc(format, func(m string) string {
+		v, present := args[m[1:len(m)-1]]
+		if !present {
+			ok = false
+			return ""
+		}
+		if f, isNum := v.(float64); isNum {
+			return strconv.FormatInt(int64(f), 10)
+		}
+		return fmt.Sprint(v)
+	})
+	if !ok {
+		return "", false, nil
+	}
+	// A value that opens the argument must not be able to turn it into an option.
+	if strings.HasPrefix(text, "-") && !strings.HasPrefix(format, "-") {
+		return "", false, fmt.Errorf("%w: a value may not start with '-'", registry.ErrInvalidArgument)
+	}
+	if strings.ContainsFunc(text, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "", false, fmt.Errorf("%w: a value may not contain control characters", registry.ErrInvalidArgument)
+	}
+	return text, true, nil
 }
 
 // pathSchema rejects option-looking values and ':' (git pathspec magic, pytest
@@ -95,65 +155,150 @@ func pathSchema(description string) map[string]any {
 // under whoever is working in the same checkout.
 var gitEnv = []string{"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0"}
 
+// words turns fixed text into literal arguments.
+func words(list ...string) []Arg {
+	out := make([]Arg, len(list))
+	for i, w := range list {
+		out[i] = Arg{Literal: w}
+	}
+	return out
+}
+
+func with(base []Arg, more ...Arg) []Arg { return append(base, more...) }
+
+func text(pattern, description string) map[string]any {
+	return map[string]any{"type": "string", "maxLength": 200, "pattern": pattern, "description": description}
+}
+
+func inputs(required []any, props map[string]any) map[string]any {
+	s := map[string]any{"properties": props}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
 // DefaultTemplates is the set shipped with the SC.
 //
-// All three are risk=ask, including the two git reads. A repository's own
-// .git/config can name programs git will execute (clean filters, for one), so a
-// caller holding files.write in the same scope could turn an auto-approved
+// Anything that runs inside a workspace is risk=ask, including the git reads. A
+// repository's own .git/config can name programs git will execute (clean filters,
+// for one), so a caller able to write files there could turn an auto-approved
 // `git status` into arbitrary execution. The obvious hooks are disabled below,
-// but the risk class is what actually holds.
+// but the risk class is what actually holds. Builds and tests run project code
+// by design.
 func DefaultTemplates() []Template {
+	git := func(args ...string) []Arg {
+		return words(append([]string{"git", "-c", "core.fsmonitor=false"}, args...)...)
+	}
+	const ask, auto = registry.RiskAsk, registry.RiskAuto
+	xcodeInputs := func(extra map[string]any) map[string]any {
+		props := map[string]any{
+			"scheme":  text("^[A-Za-z0-9][A-Za-z0-9 ._+()-]*$", "Scheme name; xcode.schemes lists them."),
+			"project": pathSchema("The .xcodeproj, relative to the workspace. Needed only if there are several."),
+		}
+		for k, v := range extra {
+			props[k] = v
+		}
+		return props
+	}
+	simulator := map[string]any{
+		"simulator": text("^[A-Za-z0-9][A-Za-z0-9 ._()-]*$", "Simulator name, such as iPhone 17; simulator.list shows them."),
+	}
+	xcode := func(action string) []Arg {
+		return with(words("xcodebuild", action),
+			Arg{Literal: "-project", Flag: "project"}, Arg{Path: "project"},
+			Arg{Literal: "-scheme"}, Arg{Format: "{scheme}"},
+			Arg{Literal: "-destination"}, Arg{Format: "platform=iOS Simulator,name={simulator}"})
+	}
 	return []Template{
 		{
-			Name:        "git.status",
-			Title:       "Git status",
-			Description: "Show the working tree status of a repository inside a workspace scope.",
-			Argv: []Arg{
-				{Literal: "git"}, {Literal: "-c"}, {Literal: "core.fsmonitor=false"},
-				{Literal: "status"}, {Literal: "--porcelain=v1"}, {Literal: "--branch"},
-			},
-			Env:     gitEnv,
-			Schema:  map[string]any{"properties": map[string]any{}},
-			Risk:    registry.RiskAsk,
-			Timeout: 30 * time.Second,
+			Name: "git.status", Title: "Git status", NeedsWorkspace: true, Risk: ask, Timeout: 30 * time.Second,
+			Description: "Show the working tree status of the repository in a workspace.",
+			Argv:        git("status", "--porcelain=v1", "--branch"), Env: gitEnv, Schema: inputs(nil, map[string]any{}),
 		},
 		{
-			Name:        "git.diff",
-			Title:       "Git diff",
-			Description: "Show unstaged (or staged) changes of a repository inside a workspace scope.",
-			Argv: []Arg{
-				{Literal: "git"}, {Literal: "-c"}, {Literal: "core.fsmonitor=false"},
-				{Literal: "--no-pager"}, {Literal: "diff"}, {Literal: "--no-color"},
-				{Literal: "--no-ext-diff"}, {Literal: "--no-textconv"},
-				{Literal: "--cached", Flag: "staged"},
-				{Literal: "--"}, {Path: "path"},
-			},
+			Name: "git.diff", Title: "Git diff", NeedsWorkspace: true, Risk: ask, Timeout: 30 * time.Second,
+			Description: "Show unstaged (or staged) changes in a workspace.",
+			Argv: with(git("--no-pager", "diff", "--no-color", "--no-ext-diff", "--no-textconv"),
+				Arg{Literal: "--cached", Flag: "staged"}, Arg{Literal: "--"}, Arg{Path: "path"}),
 			Env: gitEnv,
-			Schema: map[string]any{"properties": map[string]any{
+			Schema: inputs(nil, map[string]any{
 				"staged": map[string]any{
 					"type": "boolean", "default": false,
 					"description": "Diff the index against HEAD instead of the working tree.",
 				},
 				"path": pathSchema("Limit the diff to this path, relative to the workspace."),
-			}},
-			Risk:    registry.RiskAsk,
-			Timeout: 30 * time.Second,
+			}),
 		},
 		{
-			Name:        "pytest.path",
-			Title:       "Run pytest",
-			Description: "Run pytest on one path inside a workspace scope. Executes the repository's own test code.",
-			Argv: []Arg{
-				{Literal: "pytest"}, {Literal: "-q"}, {Literal: "--color=no"}, {Path: "path"},
-			},
-			Schema: map[string]any{
-				"properties": map[string]any{
-					"path": pathSchema("Test file or directory, relative to the workspace."),
-				},
-				"required": []any{"path"},
-			},
-			Risk:    registry.RiskAsk,
-			Timeout: 10 * time.Minute,
+			Name: "git.log", Title: "Git log", NeedsWorkspace: true, Risk: ask, Timeout: 30 * time.Second,
+			Description: "Show recent commits in a workspace, one per line.",
+			Argv:        with(git("--no-pager", "log", "--no-color", "--oneline", "--no-ext-diff"), Arg{Format: "--max-count={count}"}),
+			Env:         gitEnv,
+			Schema: inputs([]any{"count"}, map[string]any{
+				"count": map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			}),
+		},
+		{
+			Name: "pytest.path", Title: "Run pytest", NeedsWorkspace: true, Risk: ask, Timeout: 10 * time.Minute,
+			Description: "Run pytest on one path in a workspace. Executes the repository's own test code.",
+			Argv:        with(words("pytest", "-q", "--color=no"), Arg{Path: "path"}),
+			Schema: inputs([]any{"path"}, map[string]any{
+				"path": pathSchema("Test file or directory, relative to the workspace."),
+			}),
+		},
+		{
+			Name: "go.test", Title: "Run Go tests", NeedsWorkspace: true, Risk: ask, Timeout: 15 * time.Minute,
+			Description: "Run every Go test in a workspace. Executes the repository's own code.",
+			Argv:        words("go", "test", "./..."), Schema: inputs(nil, map[string]any{}),
+		},
+		{
+			Name: "xcode.schemes", Title: "List Xcode schemes", NeedsWorkspace: true, Risk: ask, Timeout: 2 * time.Minute,
+			Description: "List the schemes and targets of the Xcode project in a workspace.",
+			Argv: with(words("xcodebuild", "-list"),
+				Arg{Literal: "-project", Flag: "project"}, Arg{Path: "project"}),
+			Schema: inputs(nil, map[string]any{
+				"project": pathSchema("The .xcodeproj, relative to the workspace. Needed only if there are several."),
+			}),
+		},
+		{
+			Name: "xcode.build", Title: "Build with Xcode", NeedsWorkspace: true, Risk: ask, Timeout: 30 * time.Minute,
+			Description: "Build a scheme for an iOS simulator. Executes the project's build scripts.",
+			Argv:        xcode("build"), Schema: inputs([]any{"scheme", "simulator"}, xcodeInputs(simulator)),
+		},
+		{
+			Name: "xcode.test", Title: "Test with Xcode", NeedsWorkspace: true, Risk: ask, Timeout: 45 * time.Minute,
+			Description: "Run a scheme's tests on an iOS simulator. Executes the project's own code.",
+			Argv:        xcode("test"), Schema: inputs([]any{"scheme", "simulator"}, xcodeInputs(simulator)),
+		},
+		{
+			Name: "simulator.list", Title: "List iOS simulators", Risk: auto, Timeout: time.Minute,
+			Description: "List the iOS simulators available on this Mac.",
+			Argv:        words("xcrun", "simctl", "list", "devices", "available"), Schema: inputs(nil, map[string]any{}),
+		},
+		{
+			Name: "docker.ps", Title: "List containers", Risk: auto, Timeout: 30 * time.Second,
+			Description: "List Docker containers, including stopped ones.",
+			Argv:        words("docker", "ps", "--all", "--no-trunc"), Schema: inputs(nil, map[string]any{}),
+		},
+		{
+			// Container logs routinely hold credentials and personal data.
+			Name: "docker.logs", Title: "Container logs", Risk: ask, Timeout: 30 * time.Second,
+			Description: "Show the last lines a container logged.",
+			Argv:        with(words("docker", "logs"), Arg{Format: "--tail={lines}"}, Arg{Format: "{container}"}),
+			Schema: inputs([]any{"container", "lines"}, map[string]any{
+				"container": text("^[A-Za-z0-9][A-Za-z0-9_.-]*$", "Container name or id."),
+				"lines":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000},
+			}),
+		},
+		{
+			// status prints recent log lines, hence ask.
+			Name: "service.status", Title: "Service status", Risk: ask, Timeout: 30 * time.Second,
+			Description: "Show the state of a systemd service and its latest log lines.",
+			Argv:        with(words("systemctl", "status", "--no-pager", "--lines=50"), Arg{Format: "{service}"}),
+			Schema: inputs([]any{"service"}, map[string]any{
+				"service": text("^[A-Za-z0-9][A-Za-z0-9:_.@-]*$", "Unit name, such as nginx.service."),
+			}),
 		},
 	}
 }
@@ -161,30 +306,65 @@ func DefaultTemplates() []Template {
 // Templates is the node's immutable template set.
 type Templates struct{ byName map[string]Template }
 
-// RegisterTemplates registers every template as a kind=job capability under the
-// node's scopes and returns the lookup the job path uses.
-func RegisterTemplates(reg *registry.Registry, scopes []string, list []Template) (*Templates, error) {
+// RegisterTemplates registers every template as a kind=job capability and returns
+// the lookup the job path uses.
+//
+// A template whose program is not installed stays registered but not enabled, so
+// the owner can see it exists and policy refuses to run it.
+func RegisterTemplates(
+	reg *registry.Registry, scopes []string, list []Template, found map[string]Found,
+) (*Templates, []error) {
 	t := &Templates{byName: make(map[string]Template, len(list))}
+	var errs []error
 	for _, tpl := range list {
-		if len(tpl.Argv) == 0 || tpl.Argv[0].Literal == "" || tpl.Argv[0].Flag != "" {
-			return nil, fmt.Errorf("jobs: template %q must start with a fixed program name", tpl.Name)
+		if err := t.register(reg, scopes, tpl, found); err != nil {
+			errs = append(errs, fmt.Errorf("tool %s: %w", tpl.Name, err))
 		}
-		if tpl.Timeout <= 0 {
-			return nil, fmt.Errorf("jobs: template %q needs a timeout", tpl.Name)
-		}
-		if err := reg.Register(registry.Capability{
-			Name: tpl.Capability(), Version: "1.0.0", Kind: registry.KindJob,
-			Risk: tpl.Risk, Title: tpl.Title, Description: tpl.Description,
-			Scopes: scopes, Schema: tpl.Schema,
-		}); err != nil {
-			return nil, fmt.Errorf("jobs: register template %s: %w", tpl.Name, err)
-		}
-		t.byName[tpl.Name] = tpl
 	}
-	return t, nil
+	return t, errs
 }
 
-// Get looks a template up by its short name. A nil set holds nothing, so a core
+func (t *Templates) register(reg *registry.Registry, scopes []string, tpl Template, found map[string]Found) error {
+	if _, dup := reg.Get(tpl.Name); dup {
+		return errors.New("a tool with this name already exists")
+	}
+	if len(tpl.Argv) == 0 || tpl.Argv[0].Literal == "" || tpl.Argv[0].Flag != "" {
+		return errors.New("must start with a fixed program name")
+	}
+	if tpl.Timeout <= 0 {
+		return errors.New("needs a timeout")
+	}
+	c := registry.Capability{
+		Name: tpl.Name, Version: "1.0.0", Kind: registry.KindJob,
+		Risk: tpl.Risk, Title: tpl.Title, Description: tpl.Description,
+		Schema: tpl.Schema, Output: OutputSchema(), NeedsWorkspace: tpl.NeedsWorkspace,
+	}
+	if tpl.NeedsWorkspace {
+		c.Scopes = scopes
+	}
+	program := tpl.Argv[0].Literal
+	f, installed := found[program]
+	if installed {
+		c.Provider, c.ProviderVersion = f.Name, f.Version
+	} else if strings.HasPrefix(program, "./") {
+		installed = true // looked up in the workspace at run time
+	} else if tpl.Custom {
+		_, err := exec.LookPath(program)
+		installed = err == nil
+	}
+	if err := reg.Register(c); err != nil {
+		return err
+	}
+	if installed {
+		if err := reg.SetState(tpl.Name, registry.StateEnabled); err != nil {
+			return err
+		}
+	}
+	t.byName[tpl.Name] = tpl
+	return nil
+}
+
+// Get looks a template up by name. A nil set holds nothing, so a core
 // built without templates refuses every run job instead of panicking.
 func (t *Templates) Get(name string) (Template, bool) {
 	if t == nil {
@@ -192,17 +372,4 @@ func (t *Templates) Get(name string) (Template, bool) {
 	}
 	tpl, ok := t.byName[name]
 	return tpl, ok
-}
-
-// Names lists the registered templates, for the not_found message.
-func (t *Templates) Names() []string {
-	if t == nil {
-		return nil
-	}
-	out := make([]string, 0, len(t.byName))
-	for name := range t.byName {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
 }

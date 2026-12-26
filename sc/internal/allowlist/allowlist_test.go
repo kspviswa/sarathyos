@@ -1,14 +1,12 @@
 package allowlist
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"sarathyos/sc/internal/protocol"
 	"sarathyos/sc/internal/registry"
 )
 
@@ -35,14 +33,14 @@ func newFixture(t *testing.T, withDeny bool) *fixture {
 	reg := registry.New()
 	if err := reg.Register(registry.Capability{
 		Name: "files.read", Version: "1.0.0", Kind: registry.KindTool,
-		Risk: registry.RiskAuto, Schema: map[string]any{}, Scopes: []string{ws},
+		Risk: registry.RiskAuto, Schema: map[string]any{}, Scopes: []string{ws}, NeedsWorkspace: true,
 		State: registry.StateEnabled,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Register(registry.Capability{
 		Name: "files.write", Version: "1.0.0", Kind: registry.KindTool,
-		Risk: registry.RiskAsk, Schema: map[string]any{}, Scopes: []string{ws},
+		Risk: registry.RiskAsk, Schema: map[string]any{}, Scopes: []string{ws}, NeedsWorkspace: true,
 		State: registry.StateEnabled,
 	}); err != nil {
 		t.Fatal(err)
@@ -85,11 +83,8 @@ func path(p string) string { return filepath.Join(p, "file.txt") }
 func TestAutoCapabilityNeedsAnAllowlistRow(t *testing.T) {
 	f := newFixture(t, true)
 	d := f.pol.Evaluate(Request{Capability: "files.read", Scope: path(f.ws)})
-	if d.Code != CodeNeedsApproval {
-		t.Fatalf("code = %q (%s), want %s for an un-allowlisted auto capability", d.Code, d.Reason, CodeNeedsApproval)
-	}
-	if d.SuggestedGrant == nil {
-		t.Fatal("needs_approval must carry a suggested grant for Viswa")
+	if d.Code != CodeDisabled {
+		t.Fatalf("code = %q (%s), want %s: asking would let a caller nag a tool open", d.Code, d.Reason, CodeDisabled)
 	}
 }
 
@@ -205,12 +200,6 @@ func TestAskCapabilityNeedsApprovalWithoutAGrant(t *testing.T) {
 	d := f.pol.Evaluate(Request{Capability: "files.write", Scope: path(f.ws)})
 	if d.Code != CodeNeedsApproval {
 		t.Fatalf("code = %q (%s), want %s", d.Code, d.Reason, CodeNeedsApproval)
-	}
-	if d.SuggestedGrant["capability"] != "files.write" {
-		t.Fatalf("suggested grant = %v", d.SuggestedGrant)
-	}
-	if d.SuggestedGrant["mode"] != ModeOne {
-		t.Fatalf("the default suggestion must be the narrowest mode, got %v", d.SuggestedGrant["mode"])
 	}
 }
 
@@ -433,46 +422,8 @@ func TestDisabledAllowlistRowBlocksAutoCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := f.pol.Evaluate(Request{Capability: "files.read", Scope: path(f.ws)})
-	if d.Code != CodeNeedsApproval {
-		t.Fatalf("code = %q (%s), want %s for a disabled row", d.Code, d.Reason, CodeNeedsApproval)
-	}
-}
-
-// ------------------------------------------------------------------- approval
-
-func TestApplyApprovalResponsePersistsTheGrant(t *testing.T) {
-	f := newFixture(t, false)
-	_ = f.pol.SetAllowlist(Entry{Capability: "files.write", Scopes: []string{f.ws}, Enabled: true})
-	d := f.pol.Evaluate(Request{Capability: "files.write", Scope: path(f.ws)})
-	if d.Code != CodeNeedsApproval {
-		t.Fatalf("precondition: want needs_approval, got %q", d.Code)
-	}
-	// Feed back the suggested grant exactly as the gateway would relay it.
-	env := approvalResponse(t, d.SuggestedGrant)
-	g, err := f.pol.ApplyApprovalResponse(env, "boot-1", "")
-	if err != nil {
-		t.Fatalf("ApplyApprovalResponse: %v", err)
-	}
-	if g.Capability != "files.write" || g.Source != SourceTelegram {
-		t.Fatalf("grant = %+v (source must be telegram, not policy)", g)
-	}
-	if d := f.pol.Evaluate(Request{Capability: "files.write", Scope: path(f.ws)}); !d.Allowed() {
-		t.Fatalf("after the grant the call must be allowed: %s", d.Reason)
-	}
-}
-
-func TestApprovalDenyCreatesNoGrant(t *testing.T) {
-	f := newFixture(t, false)
-	_ = f.pol.SetAllowlist(Entry{Capability: "files.write", Scopes: []string{f.ws}, Enabled: true})
-	d := f.pol.Evaluate(Request{Capability: "files.write", Scope: path(f.ws)})
-	env := approvalResponse(t, d.SuggestedGrant)
-	env.Decision = "deny"
-	env.Note = "not this time"
-	if _, err := f.pol.ApplyApprovalResponse(env, "boot-1", ""); err == nil {
-		t.Fatal("a deny decision must not produce a grant")
-	}
-	if len(f.pol.Grants()) != 0 {
-		t.Fatal("a deny must leave the grant store empty")
+	if d.Code != CodeDisabled {
+		t.Fatalf("code = %q (%s), want %s for a disabled row", d.Code, d.Reason, CodeDisabled)
 	}
 }
 
@@ -488,7 +439,7 @@ func TestStatePersistsAndSessionGrantsDoNotSurviveRestart(t *testing.T) {
 		reg := registry.New()
 		if err := reg.Register(registry.Capability{
 			Name: "files.write", Version: "1.0.0", Kind: registry.KindTool,
-			Risk: registry.RiskAsk, Schema: map[string]any{}, Scopes: []string{ws},
+			Risk: registry.RiskAsk, Schema: map[string]any{}, Scopes: []string{ws}, NeedsWorkspace: true,
 			State: registry.StateEnabled,
 		}); err != nil {
 			t.Fatal(err)
@@ -562,7 +513,7 @@ func TestLoadNarrowsStaleScopes(t *testing.T) {
 	path := filepath.Join(root, "state.json")
 	// A hand-edited state file claiming a scope the build does not declare, plus
 	// a capability that no longer exists.
-	body := `{"registry_version":1,"node":"node-a","session_id":"boot-1","saved_at":"2026-10-02T00:00:00Z",
+	body := `{"registry_version":2,"node":"node-a","session_id":"boot-1","saved_at":"2026-10-02T00:00:00Z",
 	  "allowlist":[
 	    {"capability":"files.read","scopes":["/etc"],"enabled":true,"source":"policy"},
 	    {"capability":"files.gone","scopes":[],"enabled":true,"source":"policy"}
@@ -574,7 +525,7 @@ func TestLoadNarrowsStaleScopes(t *testing.T) {
 	reg := registry.New()
 	if err := reg.Register(registry.Capability{
 		Name: "files.read", Version: "1.0.0", Kind: registry.KindTool,
-		Risk: registry.RiskAuto, Schema: map[string]any{}, Scopes: []string{ws},
+		Risk: registry.RiskAuto, Schema: map[string]any{}, Scopes: []string{ws}, NeedsWorkspace: true,
 		State: registry.StateEnabled,
 	}); err != nil {
 		t.Fatal(err)
@@ -590,29 +541,12 @@ func TestLoadNarrowsStaleScopes(t *testing.T) {
 	if len(rows[0].Scopes) != 0 {
 		t.Fatalf("stale scope survived: %v", rows[0].Scopes)
 	}
-	if d := pol.Evaluate(Request{Capability: "files.read", Scope: "/etc/passwd"}); d.Allowed() {
-		t.Fatal("a hand-widened scope must not take effect")
-	}
-}
-
-// approvalResponse builds the approval.response frame the gateway relays after
-// Viswa decides. It goes through the schema registry so a malformed grant can
-// never be smuggled past validation.
-func approvalResponse(t *testing.T, grant map[string]any) protocol.ApprovalResponsePayload {
-	t.Helper()
-	raw, err := json.Marshal(grant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var g map[string]any
-	if err := json.Unmarshal(raw, &g); err != nil {
-		t.Fatal(err)
-	}
-	return protocol.ApprovalResponsePayload{
-		ID:        "appr-1",
-		Decision:  protocol.DecisionApprove,
-		Grant:     g,
-		DecidedBy: "viswa",
+	// Losing every workspace must turn the tool off. An empty list means "all of
+	// them", so keeping the row on would have widened it.
+	for _, scope := range []string{"/etc/passwd", filepath.Join(ws, "a.txt")} {
+		if d := pol.Evaluate(Request{Capability: "files.read", Scope: scope}); d.Code != CodeDisabled {
+			t.Fatalf("%s: code = %q, want %s", scope, d.Code, CodeDisabled)
+		}
 	}
 }
 
@@ -711,7 +645,7 @@ func TestGrantViewReportsRevokedAndExpired(t *testing.T) {
 
 func TestPolicySummarySaysWhereItCameFrom(t *testing.T) {
 	f := newFixture(t, false)
-	if src := f.pol.Summary()["source"]; src != "seeded from config.yaml at first boot" {
+	if src := f.pol.Summary()["source"]; src != "new: nothing is turned on yet" {
 		t.Fatalf("first-boot source = %v", src)
 	}
 	// Persist, then reload in a new engine: the summary must name the file.
@@ -733,5 +667,48 @@ func TestPolicySummarySaysWhereItCameFrom(t *testing.T) {
 	}
 	if src := reloaded.Summary()["source"]; !strings.Contains(src.(string), "loaded from") {
 		t.Fatalf("reloaded source = %v", src)
+	}
+}
+
+// An approval stands in for a grant and nothing else.
+func TestApprovalSatisfiesOnlyConsent(t *testing.T) {
+	f := newFixture(t, true)
+	in := Request{Capability: "files.write", Scope: path(f.ws), Approval: "appr-1"}
+	if d := f.pol.Evaluate(in); d.Code != CodeDisabled {
+		t.Errorf("turned off: code = %q, want %s", d.Code, CodeDisabled)
+	}
+	_ = f.pol.SetAllowlist(Entry{Capability: "files.write", Scopes: []string{f.ws}, Enabled: true})
+	if d := f.pol.Evaluate(in); !d.Allowed() {
+		t.Errorf("approved call refused: %s", d.Reason)
+	}
+	out := in
+	out.Scope = path(f.outside)
+	if d := f.pol.Evaluate(out); d.Code != CodeScopeViolation {
+		t.Errorf("outside: code = %q, want %s", d.Code, CodeScopeViolation)
+	}
+	if d := f.pol.Evaluate(Request{Capability: "shell.exec", Approval: "appr-1"}); d.Code != CodeDenied {
+		t.Errorf("deny: code = %q, want %s", d.Code, CodeDenied)
+	}
+	in.Approval = ""
+	if d := f.pol.Evaluate(in); d.Code != CodeNeedsApproval {
+		t.Errorf("an approval outlived its call: code = %q", d.Code)
+	}
+}
+
+// On a node with no workspaces, the file tools once had no limit at all.
+func TestNoWorkspacesMeansNoFileAccess(t *testing.T) {
+	reg := registry.New()
+	if err := reg.Register(registry.Capability{
+		Name: "files.read", Version: "1.0.0", Kind: registry.KindTool, NeedsWorkspace: true,
+		Risk: registry.RiskAuto, Schema: map[string]any{}, State: registry.StateEnabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pol := New(reg, Options{Node: "node-a"})
+	if err := pol.SetAllowlist(Entry{Capability: "files.read", Enabled: true}); err == nil {
+		t.Error("a file tool was turned on with nowhere to work")
+	}
+	if d := pol.Evaluate(Request{Capability: "files.read", Scope: "/etc/passwd"}); d.Allowed() {
+		t.Error("a node with no workspaces served /etc/passwd")
 	}
 }

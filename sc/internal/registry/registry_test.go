@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -13,7 +14,7 @@ func tool(name, risk string, scopes []string, props map[string]any) Capability {
 	}
 	return Capability{
 		Name: name, Version: "1.0.0", Kind: KindTool, Risk: risk,
-		Schema: schema, Scopes: scopes, State: StateRegistered,
+		Schema: schema, Scopes: scopes, NeedsWorkspace: len(scopes) > 0, State: StateRegistered,
 	}
 }
 
@@ -159,44 +160,6 @@ func TestReRegisteringANewVersionRequiresDeprecation(t *testing.T) {
 	}
 }
 
-func TestHashIsStableAcrossRegistrationOrder(t *testing.T) {
-	a := New()
-	b := New()
-	for _, reg := range []*Registry{a, b} {
-		if err := reg.Register(tool("files.read", RiskAuto, []string{"/ws"}, nil)); err != nil {
-			t.Fatal(err)
-		}
-		if err := reg.Register(tool("sys.info", RiskAuto, nil, nil)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Register in the opposite order into a third registry.
-	c := New()
-	if err := c.Register(tool("sys.info", RiskAuto, nil, nil)); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Register(tool("files.read", RiskAuto, []string{"/ws"}, nil)); err != nil {
-		t.Fatal(err)
-	}
-	if a.Hash() != b.Hash() || a.Hash() != c.Hash() {
-		t.Fatalf("hash depends on load order: %s %s %s", a.Hash(), b.Hash(), c.Hash())
-	}
-}
-
-func TestHashChangesWithTheSurface(t *testing.T) {
-	reg := New()
-	if err := reg.Register(tool("files.read", RiskAuto, []string{"/ws"}, nil)); err != nil {
-		t.Fatal(err)
-	}
-	before := reg.Hash()
-	if err := reg.SetState("files.read", StateEnabled); err != nil {
-		t.Fatal(err)
-	}
-	if reg.Hash() == before {
-		t.Fatal("enabling a capability must change the advertised hash")
-	}
-}
-
 func TestAttachRequiresRegistration(t *testing.T) {
 	reg := New()
 	if err := reg.Attach("nope", stub{}); err == nil {
@@ -249,4 +212,21 @@ type stub struct{}
 
 func (stub) Invoke(_ context.Context, _ Context, _ map[string]any) (any, error) {
 	return nil, nil
+}
+
+// A workspace list means nothing on a tool that never asks where it runs, and
+// would read as a limit that is not enforced.
+func TestScopesWithoutAWorkspaceNeedAreRefused(t *testing.T) {
+	c := tool("a.b", RiskAuto, nil, nil)
+	c.Scopes = []string{"/ws"}
+	if err := New().Register(c); err == nil {
+		t.Fatal("scopes on a tool that takes no workspace were accepted")
+	}
+}
+
+func TestOfferNeverContainsPaths(t *testing.T) {
+	doc := tool("files.read", RiskAuto, []string{"/Users/someone/ws"}, nil).Offer([]string{"app"})
+	if text := fmt.Sprint(doc); strings.Contains(text, "/Users") || !strings.Contains(text, "app") {
+		t.Fatalf("offer = %v", doc)
+	}
 }

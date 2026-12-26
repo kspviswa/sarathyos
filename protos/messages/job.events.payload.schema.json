@@ -2,13 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sarathy.local/schemas/messages/job.events.payload.schema.json",
   "title": "job.events",
-  "description": "Streaming job events (spec 5.3, 7.3).",
+  "description": "Live output. Best effort: seq shows gaps.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "job_id",
     "seq",
-    "kind"
+    "kind",
+    "data"
   ],
   "properties": {
     "job_id": {
@@ -23,20 +24,11 @@
       "enum": [
         "stdout",
         "stderr",
-        "progress",
-        "subagent",
         "log"
       ]
     },
     "data": {
-      "type": [
-        "object",
-        "array",
-        "string",
-        "number",
-        "boolean",
-        "null"
-      ]
+      "type": "string"
     }
   }
 }

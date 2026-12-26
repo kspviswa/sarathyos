@@ -2,7 +2,7 @@
 // envelope, the schema registry that validates every message, and the
 // WebSocket client that dials OUT to the gateway.
 //
-// Per SARATHY_CLIENTS_SPEC.md section 5, the node never accepts inbound
+// Per docs/PROTOCOL.md section 1, the node never accepts inbound
 // connections; it originates the TCP/TLS connection and the gateway is the
 // only listener.
 package protocol
@@ -13,36 +13,30 @@ import (
 	"time"
 )
 
-// Version is the envelope version this build speaks (SARATHY_CLIENTS_SPEC.md
-// section 5.2). Bumping it requires a schema change in protos/.
-const Version = 1
+// Version is the envelope version this build speaks (docs/PROTOCOL.md
+// section 2). Bumping it requires a schema change in protos/.
+const Version = 2
 
 // MessageType is the strict dispatch key (spec section 5.3). There is no
 // free-form type: unknown types are dropped with an error reply.
 type MessageType string
 
-// Fleet / control.
+// The complete set (docs/PROTOCOL.md section 5).
 const (
-	TypeHello           MessageType = "hello"
-	TypeHeartbeat       MessageType = "heartbeat"
+	TypeAuthHello       MessageType = "auth.hello"
+	TypeAuthChallenge   MessageType = "auth.challenge"
+	TypeAuthProof       MessageType = "auth.proof"
+	TypeAuthResult      MessageType = "auth.result"
 	TypeCapabilityUpd   MessageType = "capability.update"
-	TypeNodeList        MessageType = "node.list"
-	TypeNodeAdd         MessageType = "node.add"
-	TypeNodeRevoke      MessageType = "node.revoke"
-	TypePairRequest     MessageType = "pair.request"
-	TypePairConfirm     MessageType = "pair.confirm"
+	TypeHeartbeat       MessageType = "heartbeat"
 	TypeToolCall        MessageType = "tool.call"
 	TypeToolResult      MessageType = "tool.result"
-	TypeToolStream      MessageType = "tool.stream"
 	TypeJobSubmit       MessageType = "job.submit"
 	TypeJobStatus       MessageType = "job.status"
 	TypeJobEvents       MessageType = "job.events"
 	TypeJobCancel       MessageType = "job.cancel"
-	TypeJobArtifact     MessageType = "job.artifact"
-	TypeSvcRegister     MessageType = "svc.register"
-	TypeSvcProxy        MessageType = "svc.proxy"
 	TypeApprovalRequest MessageType = "approval.request"
-	TypeApprovalResp    MessageType = "approval.response"
+	TypeApprovalUpdate  MessageType = "approval.update"
 )
 
 // Envelope is the wire frame. Field names match protos/envelope.schema.json.
@@ -62,49 +56,29 @@ const TimeLayout = time.RFC3339
 // Now returns the canonical timestamp for "right now".
 func Now() string { return time.Now().UTC().Format(TimeLayout) }
 
-// Result codes carried by tool.result (protos/messages/tool.result...).
+// Result codes carried by tool.result and job.status.
 const (
-	CodeOK                = ""
-	CodeNeedsApproval     = "needs_approval"
-	CodeDenied            = "denied"
-	CodeNotFound          = "not_found"
-	CodeDisabled          = "disabled"
-	CodeScopeViolation    = "scope_violation"
-	CodeInvalidArguments  = "invalid_arguments"
-	CodeInternal          = "internal"
-	CodeUnknownCapability = "not_found"
+	CodeOK               = ""
+	CodeNeedsApproval    = "needs_approval"
+	CodeDenied           = "denied"
+	CodeExpired          = "expired"
+	CodeNotFound         = "not_found"
+	CodeDisabled         = "disabled"
+	CodeScopeViolation   = "scope_violation"
+	CodeInvalidArguments = "invalid_arguments"
+	CodeBusy             = "busy"
+	CodeInternal         = "internal"
 )
 
-// Job states — the A2A state machine of spec section 5.4. Terminal states are
-// owned by the gateway ledger; the SC only reports evidence.
+// How a pending approval ended (approval.update).
 const (
-	JobSubmitted      = "submitted"
-	JobRunning        = "running"
-	JobInputRequired  = "input-required"
-	JobCompleted      = "completed"
-	JobFailed         = "failed"
-	JobCanceled       = "canceled"
-	JobStateSubmitted = JobSubmitted
-	JobStateRunning   = JobRunning
-	JobStateInput     = JobInputRequired
-	JobStateCompleted = JobCompleted
-	JobStateFailed    = JobFailed
-	JobStateCanceled  = JobCanceled
+	OutcomeApproved = "approved"
+	OutcomeDenied   = "denied"
+	OutcomeExpired  = "expired"
+	OutcomeCanceled = "canceled"
 )
 
-// Payload structs for the message types this slice implements end to end.
-// Fields map 1:1 onto the payload schemas; tags are part of the contract.
-
-type HelloPayload struct {
-	Node            string `json:"node"`
-	Name            string `json:"name,omitempty"`
-	Version         string `json:"version"`
-	Platform        string `json:"platform,omitempty"`
-	Arch            string `json:"arch,omitempty"`
-	CapabilitiesHas string `json:"capabilities_hash"`
-	Capabilities    []any  `json:"capabilities,omitempty"`
-	Paired          bool   `json:"paired,omitempty"`
-}
+// Payload structs. Fields map 1:1 onto the payload schemas; tags are contract.
 
 type HeartbeatPayload struct {
 	UptimeS      int64   `json:"uptime_s"`
@@ -115,32 +89,14 @@ type HeartbeatPayload struct {
 }
 
 type CapabilityUpdatePayload struct {
-	Action       string           `json:"action"`
+	Hash         string           `json:"hash"`
 	Capabilities []map[string]any `json:"capabilities"`
-}
-
-type PairRequestPayload struct {
-	Node     string `json:"node"`
-	Name     string `json:"name,omitempty"`
-	Nonce    string `json:"nonce"`
-	KeyProof string `json:"key_proof"`
-	Version  string `json:"version"`
-	Platform string `json:"platform,omitempty"`
-	Arch     string `json:"arch,omitempty"`
-}
-
-type PairConfirmPayload struct {
-	Node          string   `json:"node"`
-	Accepted      bool     `json:"accepted"`
-	Reason        string   `json:"reason,omitempty"`
-	SessionToken  *string  `json:"session_token"`
-	DefaultScopes []string `json:"default_scopes,omitempty"`
-	Code          *string  `json:"code"`
 }
 
 type ToolCallPayload struct {
 	CallID     string         `json:"call_id"`
 	Capability string         `json:"capability"`
+	Workspace  string         `json:"workspace,omitempty"`
 	Arguments  map[string]any `json:"arguments"`
 	TimeoutMS  int            `json:"timeout_ms,omitempty"`
 }
@@ -153,31 +109,49 @@ type ToolResultPayload struct {
 	Code   string `json:"code,omitempty"`
 }
 
+type JobSubmitPayload struct {
+	JobID      string         `json:"job_id"`
+	Capability string         `json:"capability"`
+	Workspace  string         `json:"workspace,omitempty"`
+	Arguments  map[string]any `json:"arguments"`
+}
+
+type JobStatusPayload struct {
+	JobID   string         `json:"job_id"`
+	State   string         `json:"state"`
+	Message string         `json:"message,omitempty"`
+	Code    string         `json:"code,omitempty"`
+	Output  map[string]any `json:"output,omitempty"`
+}
+
+type JobEventPayload struct {
+	JobID string `json:"job_id"`
+	Seq   int    `json:"seq"`
+	Kind  string `json:"kind"`
+	Data  string `json:"data"`
+}
+
+type JobCancelPayload struct {
+	JobID  string `json:"job_id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ApprovalRequestPayload tells the gateway a person is needed at the node. There
+// is no message by which the gateway could answer.
 type ApprovalRequestPayload struct {
-	ID             string         `json:"id"`
-	Capability     string         `json:"capability"`
-	Scope          *string        `json:"scope"`
-	Reason         string         `json:"reason"`
-	CallID         *string        `json:"call_id"`
-	JobID          *string        `json:"job_id"`
-	SuggestedGrant map[string]any `json:"suggested_grant"`
-	Extra          map[string]any `json:"-"`
+	ID         string `json:"id"`
+	Capability string `json:"capability"`
+	Workspace  string `json:"workspace,omitempty"`
+	Reason     string `json:"reason"`
+	CallID     string `json:"call_id,omitempty"`
+	JobID      string `json:"job_id,omitempty"`
+	ExpiresAt  string `json:"expires_at"`
 }
 
-type ApprovalResponsePayload struct {
-	ID        string         `json:"id"`
-	Decision  string         `json:"decision"`
-	Grant     map[string]any `json:"grant"`
-	DecidedBy string         `json:"decided_by,omitempty"`
-	Note      string         `json:"note,omitempty"`
+type ApprovalUpdatePayload struct {
+	ID      string `json:"id"`
+	Outcome string `json:"outcome"`
 }
-
-// Decisions for approval.response.
-const (
-	DecisionApprove = "approve"
-	DecisionDeny    = "deny"
-	DecisionExpire  = "expire"
-)
 
 // ErrUnknownType is returned when a message carries a type outside the
 // dispatch table (spec section 5.3: drop + error reply).

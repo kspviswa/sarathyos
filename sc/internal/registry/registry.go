@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -75,8 +74,8 @@ type Context struct {
 	Call string
 	// Job is the A2A job id when the call came from a job, else "".
 	Job string
-	// Scope is the scope the engine authorised for this call. Adapters should
-	// treat it as the ceiling and re-verify (defence in depth).
+	// Scope is the workspace root the call was authorised for. Path arguments are
+	// relative to it, and adapters re-verify containment (defence in depth).
 	Scope string
 }
 
@@ -96,16 +95,25 @@ var (
 // Capability is the spec section 6 capability document. Field names and json
 // tags are the contract with protos/capability.schema.json.
 type Capability struct {
-	Name         string         `json:"name"`
-	Version      string         `json:"version"`
-	Kind         string         `json:"kind"`
-	Risk         string         `json:"risk"`
-	Schema       map[string]any `json:"schema"`
-	Scopes       []string       `json:"scopes,omitempty"`
-	State        string         `json:"state"`
-	DeprecatedAt *string        `json:"deprecated_at"`
-	Title        string         `json:"title,omitempty"`
-	Description  string         `json:"description,omitempty"`
+	Name    string         `json:"name"`
+	Version string         `json:"version"`
+	Kind    string         `json:"kind"`
+	Risk    string         `json:"risk"`
+	Schema  map[string]any `json:"schema"`
+	// Output describes what the capability returns. It is advertised, not enforced.
+	Output map[string]any `json:"output,omitempty"`
+	// NeedsWorkspace says the capability acts inside a workspace. It is explicit
+	// because an empty Scopes used to mean "no limit": a node with no workspaces
+	// configured then served any file on the machine.
+	NeedsWorkspace bool     `json:"needs_workspace,omitempty"`
+	Scopes         []string `json:"scopes,omitempty"`
+	// Provider is the software behind the capability, as detected on this node.
+	Provider        string  `json:"provider,omitempty"`
+	ProviderVersion string  `json:"provider_version,omitempty"`
+	State           string  `json:"state"`
+	DeprecatedAt    *string `json:"deprecated_at"`
+	Title           string  `json:"title,omitempty"`
+	Description     string  `json:"description,omitempty"`
 }
 
 // Usable reports whether the capability may be invoked right now.
@@ -113,8 +121,47 @@ func (c Capability) Usable() bool {
 	return c.State == StateEnabled || c.State == StateRegistered
 }
 
-// Document renders the capability as the wire object validated by
-// protos/capability.schema.json.
+// Offer renders the capability as the gateway sees it (protos/capability.schema.json).
+// It names workspaces, never paths: where things live on this machine is not the
+// gateway's business.
+func (c Capability) Offer(workspaces []string) map[string]any {
+	output := c.Output
+	if output == nil {
+		output = map[string]any{"type": "object"}
+	}
+	doc := map[string]any{
+		"name": c.Name, "version": c.Version, "kind": c.Kind, "risk": c.Risk,
+		"input": argsSchema(c.Schema), "output": output,
+	}
+	if c.NeedsWorkspace {
+		doc["workspaces"] = workspaces
+	}
+	if c.Title != "" {
+		doc["title"] = c.Title
+	}
+	if c.Description != "" {
+		doc["description"] = c.Description
+	}
+	if c.Provider != "" {
+		provider := map[string]any{"name": c.Provider}
+		if c.ProviderVersion != "" {
+			provider["version"] = c.ProviderVersion
+		}
+		doc["provider"] = provider
+	}
+	return doc
+}
+
+// argsSchema completes a declared argument schema: an object with no extras.
+func argsSchema(schema map[string]any) map[string]any {
+	doc := map[string]any{"type": "object", "additionalProperties": false}
+	for k, v := range schema {
+		doc[k] = v
+	}
+	return doc
+}
+
+// Document renders the capability for the local control surface.
 func (c Capability) Document() map[string]any {
 	doc := map[string]any{
 		"name":    c.Name,
@@ -220,6 +267,8 @@ func (r *Registry) validateMeta(c Capability) error {
 		return fmt.Errorf("registry: %s needs a kind", c.Kind)
 	case !validRisk[c.Risk]:
 		return fmt.Errorf("registry: %s has risk %q; want auto|ask|deny", c.Name, c.Risk)
+	case !c.NeedsWorkspace && len(c.Scopes) > 0:
+		return fmt.Errorf("registry: %s has scopes but does not declare that it needs a workspace", c.Name)
 	case c.Schema == nil:
 		return fmt.Errorf("registry: %s needs an argument schema", c.Name)
 	}
@@ -243,14 +292,8 @@ func sameDefinition(a, b Capability) bool {
 // cheap and hermetic — and it means a capability can never accidentally reach
 // the network or depend on another capability's schema.
 func compileArgs(schema map[string]any, name string) (*jsonschema.Schema, error) {
-	doc := map[string]any{
-		"$schema":              "https://json-schema.org/draft/2020-12/schema",
-		"type":                 "object",
-		"additionalProperties": false,
-	}
-	for k, v := range schema {
-		doc[k] = v
-	}
+	doc := argsSchema(schema)
+	doc["$schema"] = "https://json-schema.org/draft/2020-12/schema"
 	doc["$id"] = "https://sarathy.local/capabilities/" + name + ".args.json"
 
 	compiler := jsonschema.NewCompiler()
@@ -387,42 +430,6 @@ func shorten(msg string) string {
 	return strings.TrimSpace(msg)
 }
 
-// Hash is the stable digest of the capability set, advertised in hello
-// (spec section 5.3) so the gateway can tell when a node's surface changed.
-// Only fields that change behaviour are hashed; titles and descriptions are not.
-func (r *Registry) Hash() string {
-	type digestEntry struct {
-		Name, Version, Kind, Risk, State string
-		Schema                           string
-		Scopes                           []string
-	}
-	r.mu.RLock()
-	entries := make([]digestEntry, 0, len(r.order))
-	for _, n := range r.order {
-		c := r.caps[n]
-		if c == nil {
-			continue
-		}
-		raw, _ := json.Marshal(c.Schema)
-		scopes := append([]string(nil), c.Scopes...)
-		sort.Strings(scopes)
-		entries = append(entries, digestEntry{
-			Name: c.Name, Version: c.Version, Kind: c.Kind, Risk: c.Risk,
-			State: c.State, Schema: string(raw), Scopes: scopes,
-		})
-	}
-	r.mu.RUnlock()
-
-	// Sorted by name, not registration order: two identical nodes must hash the
-	// same regardless of plugin load order.
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
-	raw, err := json.Marshal(entries)
-	if err != nil {
-		raw = []byte("unhashable")
-	}
-	return fmt.Sprintf("sha256:%x", fnv1a(raw))
-}
-
 // Documents renders every capability as its wire object, for the hello snapshot
 // and the capability.update frame.
 func (r *Registry) Documents() []map[string]any {
@@ -432,21 +439,4 @@ func (r *Registry) Documents() []map[string]any {
 		out = append(out, c.Document())
 	}
 	return out
-}
-
-// fnv1a is a small non-cryptographic digest. The capabilities hash is an
-// integrity marker for the fleet view, not a security primitive — the pairing
-// key hash (protocol.KeyProof) is the security-relevant one and uses sha256.
-// We inline it rather than import hash/fnv purely to avoid an extra dep.
-func fnv1a(b []byte) uint64 {
-	const (
-		offset = 14695981039346656037
-		prime  = 1099511628211
-	)
-	h := uint64(offset)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= prime
-	}
-	return h
 }
