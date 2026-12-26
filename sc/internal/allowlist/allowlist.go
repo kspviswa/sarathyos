@@ -101,9 +101,8 @@ func (e Entry) Document() map[string]any {
 	return doc
 }
 
-// Grant is a capability-bound elevation (spec section 6.2). Field names and
-// tags are the contract with protos/grant.schema.json, so a grant created here
-// can be embedded verbatim in an approval.request's suggested_grant.
+// Grant is a capability-bound elevation (docs/DESIGN.md section 3). It
+// never leaves this machine: no protocol message carries one.
 type Grant struct {
 	ID         string  `json:"id,omitempty"`
 	Capability string  `json:"capability"`
@@ -128,7 +127,7 @@ type Grant struct {
 	consumed bool
 }
 
-// Document renders the grant as a protos/grant.schema.json-valid object.
+// Document renders the grant for the local control surface.
 func (g Grant) Document() map[string]any {
 	doc := map[string]any{
 		"capability": g.Capability,
@@ -484,9 +483,8 @@ func (e *Engine) Grants() []Grant {
 
 // GrantView renders a grant for the local control surface.
 //
-// The wire document (Document) cannot carry a spent one-shot or an expired
-// window, because grant.schema.json has no field for it: those are facts about
-// this host's clock and bookkeeping, not about the grant. The shell UI therefore
+// A spent one-shot or an expired window depends on this host's clock and
+// bookkeeping, so it is not part of the grant itself. The shell UI therefore
 // gets Document() plus an explicit “state“ rather than inferring "active" from
 // a missing “revoked“ flag and being wrong whenever it does.
 func (e *Engine) GrantView(g Grant) map[string]any {
