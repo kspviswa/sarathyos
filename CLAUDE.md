@@ -1,15 +1,16 @@
 # Instructions for coding agents
 
 You are working in **sarathyos**, the node side of Sarathy Clients (SC). Read
-`docs/SC_SPEC.md` before your first change and `ToDo.md` for the current task
-queue. `README.md` has the layout and the commands.
+`docs/DESIGN.md` and `docs/PROTOCOL.md` before your first change and `ToDo.md` for
+the current task queue. `docs/SC_SPEC.md` is the original vision; where it differs, the
+other two win. `README.md` has the layout and the commands.
 
 ## What this repo is
 
 A Go daemon (`sc/`) that dials out to a gateway and executes typed capabilities
 inside declared scopes, plus the JSON protocol schemas (`protos/`) both ends
-validate against, plus an e2e harness that runs the real daemon in a Linux
-network namespace against a real gateway listener.
+validate against, plus a mock gateway and e2e tests that run the real daemon against
+it over a real socket.
 
 ## What this repo is not
 
@@ -19,7 +20,9 @@ wrong, not the architecture.
 
 Not the gateway. `e2e/gateway/sarathy/` is a vendored copy of the Python gateway
 module for testing. Never edit it; it is refreshed from the private `sarathy`
-repo (see `e2e/gateway/README.md`). Gateway changes are out of scope here.
+repo (see `e2e/gateway/README.md`). It speaks protocol v1 and is not used by the
+current tests. Gateway changes are out of scope here; `sc/internal/mockgateway` stands
+in for it and must follow `docs/PROTOCOL.md`.
 
 ## Non-negotiables
 
@@ -43,15 +46,15 @@ Nothing is done until all three pass:
 
 ```bash
 cd sc && gofmt -l . && go vet ./... && go test ./...
-PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh     # 51 checks, 0 failures
+./e2e/run_e2e.sh     # real sc program against the mock gateway
 ```
 
 Plus a test for the new behaviour. Tests state what breaks if the code is wrong,
 not what the code does. Table tests for validation, in-process fakes for
-transports, the namespace e2e for anything that crosses the wire.
+transports, `sc/e2e` for anything that crosses the wire.
 
 If the e2e suite fails, fix it before moving on. It is the only thing that proves
-the node and the gateway still agree. A test that depends on a service being
+the node still follows `docs/PROTOCOL.md`. A test that depends on a service being
 absent from a fixed port is a bug in the test: use `freePort`-style allocation.
 
 ## Style

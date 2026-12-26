@@ -1,111 +1,109 @@
 # Sarathy OS
 
-The node side of Sarathy: a deterministic executor daemon that lets the Sarathy
-brain (running in a VM) use your own machines without SSH, without an agent on
-the node, and without ever handing the LLM a credential.
+The node side of Sarathy. A **Sarathy Client** (`sc`) runs on one of your machines,
+connects out to the Sarathy gateway, and offers a fixed set of tools you choose. There
+is no shell, no SSH and no language model on the node.
 
-An **SC** (Sarathy Client) is a small Go daemon. It dials out to the gateway over
-a WebSocket, proves a pairing key, and then executes only typed, pre-registered
-capabilities inside scopes you declared. Anything else returns `needs_approval`
-and is escalated to Viswa on Telegram. The allowlist and the grant store live on
-the node, so the gateway cannot widen them.
+- **You choose the tools.** All are off until you turn them on, per folder.
+- **You approve on the machine.** The gateway can ask, never answer.
+- **Both sides prove who they are** at every connection.
 
-Full design: [`docs/SC_SPEC.md`](docs/SC_SPEC.md). Work queue and current state:
-[`ToDo.md`](ToDo.md). Agent instructions: [`CLAUDE.md`](CLAUDE.md).
+| Document | For |
+|---|---|
+| [`docs/DESIGN.md`](docs/DESIGN.md) | How it works, and what it does not protect against |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Building the gateway side |
+| [`ToDo.md`](ToDo.md) | What is next |
+| [`CLAUDE.md`](CLAUDE.md) | Instructions for coding agents |
+| [`docs/SC_SPEC.md`](docs/SC_SPEC.md) | The original vision, partly superseded |
+
+## Try it on one machine
+
+This uses the mock gateway, so you need only Go 1.23. From the repository folder:
+
+```bash
+cd sc && go build -o /tmp/sc-try/ ./cmd/...
+```
+
+The client needs the schemas in `protos/`. It finds them when run from inside this
+repository. Elsewhere, set `SC_PROTOS_DIR`.
+
+1. Name a folder in `~/.sarathyos/config.yaml`:
+
+   ```yaml
+   workspaces:
+     app: ~/ws/app
+   ```
+
+2. In one terminal, start the mock gateway:
+
+   ```bash
+   /tmp/sc-try/sc-mock-gateway
+   ```
+
+3. In a second, pair. It shows a code and waits:
+
+   ```bash
+   /tmp/sc-try/sc pair --gateway ws://127.0.0.1:18790/sc
+   ```
+
+   Type `nodes` in the first terminal, compare the code, then type `accept <node>`.
+   Answer `y` in the second, and start the client:
+
+   ```bash
+   /tmp/sc-try/sc run
+   ```
+
+4. In a third, turn on a tool:
+
+   ```bash
+   /tmp/sc-try/sc tools on git.status --workspace app
+   ```
+
+5. In the mock gateway, type `job <node> git.status app`. Then see it waiting, and
+   approve it:
+
+   ```bash
+   /tmp/sc-try/sc approvals
+   ```
+
+   ```bash
+   /tmp/sc-try/sc approve <id>
+   ```
+
+The same controls are at `http://127.0.0.1:17871/`. `sc help` lists every command.
+
+With a real gateway, use its `wss://` address and accept the node in the dashboard's
+settings.
 
 ## Layout
 
 ```
-protos/            JSON schemas: envelope, capabilities, every message payload.
-                   Single source of truth for both ends. Versioned.
-sc/                The SC runtime (Go 1.23, module sarathyos/sc).
-  cmd/sc           daemon: `sc run`, `sc pair`, `sc version`
-  cmd/scctl        terminal management over the local control API
-  internal/        protocol, registry, allowlist, capabilities, jobs,
-                   svcproxy, keyring, audit, control, config, core
-  ui/              embedded web shell (plain HTML/CSS/ES modules, no build step)
-e2e/               end-to-end proof: real daemon in a Linux network namespace,
-                   real gateway listener on the host, 51 assertions
-  gateway/         the gateway half of SC, vendored so this repo tests alone
-docs/SC_SPEC.md    the architecture spec
+docs/                    design and protocol
+protos/                  message schemas and login test vectors
+sc/                      the client (Go, module sarathyos/sc)
+  cmd/sc                 the client and its commands
+  cmd/scctl              the management commands alone
+  cmd/sc-mock-gateway    a gateway to type into
+  internal/              protocol, identity, core, jobs, allowlist, ...
+  ui/                    the local page (plain HTML, CSS and JavaScript)
+  e2e/                   end-to-end tests
+e2e/                     runner, and version 1 leftovers
 ```
 
-The **gateway** half (`sarathy/sc/*.py` in the private `sarathy` repo: node
-registry, job ledger, approval router, `/api/sc/*` routes, dashboard fleet view)
-is not developed here. It is vendored, unmodified, into `e2e/gateway/` so the
-end-to-end run has a real counterpart to talk to. See
-[`e2e/gateway/README.md`](e2e/gateway/README.md) for the pinned commit and how to
-refresh it.
-
-## Quickstart
-
-Build and test the daemon. No Python needed:
+## Test
 
 ```bash
-cd sc
-go build ./... && go vet ./... && go test ./...
-go build -o /tmp/sc ./cmd/sc && /tmp/sc version
+cd sc && gofmt -l . && go vet ./... && go test ./...
 ```
-
-Run the daemon against your own gateway:
-
-```bash
-sc pair --gateway wss://gateway.example/sc --code <pairing-key>
-sc run --foreground          # config: ~/.sarathyos/config.yaml
-scctl status                 # or: scctl ls, scctl grant ls, scctl logs
-```
-
-The shell UI is served by the daemon itself at `http://127.0.0.1:17871/`.
-
-## End-to-end proof
-
-`e2e/run_e2e.sh` starts a real gateway listener on the host, puts the daemon
-inside a network namespace (its own network stack, so "dials out" is tested
-rather than asserted), and walks ten steps: pairing, heartbeat, an allowed
-read, a scope violation, an approval that grants and resumes, a check that the
-gateway cannot widen policy, reconnect, `scctl`, a `run` job, and revoke.
-
-```bash
-python3 -m venv .venv-e2e
-.venv-e2e/bin/pip install -r e2e/gateway/requirements.txt
-PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh
-```
-
-Requirements: Go toolchain, git, `unshare` with user namespaces, `slirp4netns` (or
-`sudo` for the veth fallback), Python 3.11+. The run prints 51 checks and cleans
-up after itself. `--keep` leaves the scratch directory for inspection;
-`--gateway-repo <path>` runs against a real `sarathy` checkout instead of the
-vendored copy.
-
-`e2e/capture_*.sh` (screenshots) need the gateway repo and a browser; they are
-not part of the pass/fail bar.
 
 ## Status
 
-Phase 1 and most of Phase 3 of the spec are built and green: pairing, heartbeat
-watchdog, capability registry, allowlist with scopes, grants, approvals,
-`files.read`, `files.write`, `sys.info`, service descriptors, append-only audit,
-local control API, embedded shell, and `run` job templates (`git.status`,
-`git.diff`, `pytest.path`). The `sdd` job runner is not bound yet, service proxying stops at the descriptor, and the Tauri wrapper does not
-exist (the web shell stands in for it). `ToDo.md` carries the ordered work with
-acceptance criteria.
+The client, protocol version 2 and the mock gateway work, tested on macOS. Not done:
 
-### Run jobs
-
-`job.submit` with `type: "run"` names a template the node ships; it cannot carry a
-command:
-
-```json
-{"job_id": "j1", "type": "run", "workspace": "/Users/me/ws/app",
- "spec": {"template": "git.diff", "args": {"staged": true, "path": "src"}}}
-```
-
-Each template is a `kind: job` capability (`run.git.status`, ...) under the node's
-scopes and is `risk: ask`, so the first use raises an approval. A repository's own
-config or tests can execute code, which is why even the git reads are not `auto`.
-Exit 0 is `completed`; any other exit, or a timeout, is `failed`. The
-`job.artifact` frame carries `{exit_code, reason, tail, ...}` as a `data:` URI in
-`content_ref`. Templates are defined in `sc/internal/jobs/templates.go`.
+- The real gateway does not speak version 2 yet, so today this works only with the mock.
+- Not yet run on Linux.
+- Claude Code, Codex and opencode are detected but cannot be run until there is a
+  sandbox.
 
 ## Legacy
 

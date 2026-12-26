@@ -1,12 +1,11 @@
 # ToDo — Sarathy Client runtime
 
-Work queue for this repo. Read `CLAUDE.md` first, then `docs/SC_SPEC.md`. Take
-tasks in order; do not start the next phase while the current phase's exit
-criteria are unmet.
+Work queue for this repo. Read `CLAUDE.md` first, then `docs/DESIGN.md` and
+`docs/PROTOCOL.md`. Take tasks in order, except where a task says what it waits for.
 
-Last verified state: **2026-12-26**, `go test ./...` green in all 13 packages,
-`e2e/run_e2e.sh` 45 checks / 0 failures against the vendored gateway fixture.
-T1 adds 6 checks (51); that run is still owed on Linux, see T1.
+Last verified: **2026-12-26** on macOS: `go vet`, `go test ./...` and
+`e2e/run_e2e.sh` against the mock gateway. `go vet` also passes for Linux, but
+**nothing has been run on Linux yet**; see T7.
 
 ---
 
@@ -14,102 +13,64 @@ T1 adds 6 checks (51); that run is still owed on Linux, see T1.
 
 | Area | State | Where |
 |---|---|---|
-| Protocol | envelope codec, schema validation from `protos/`, reconnect with jittered backoff, 30s heartbeat | `sc/internal/protocol` |
-| Pairing | `pair.request` proof, `pair.confirm`, key stored in the node keyring, gateway keeps only sha256 | `sc/internal/core`, `keyring`, `protocol` |
-| Capability registry | compiled-in adapters, schema compiled at startup, risk class, lifecycle states | `sc/internal/registry`, `capabilities` |
-| Policy | per-capability allowlist with scopes, grants (one/session/task/time/perpetual), `needs_approval` → `approval.request` → resume after grant | `sc/internal/allowlist`, `core.handleToolCall` |
-| Capabilities | `files.read` (64KiB cap), `files.write`, `sys.info` | `sc/internal/capabilities` |
-| Audit | append-only JSONL, deny and grant events included | `sc/internal/audit` |
-| Jobs | manager, A2A state machine, closed type set; `run` executes typed templates, `sdd` has **no runner bound** | `sc/internal/jobs`, `core.handleJobSubmit` |
-| Services | descriptor registry, expose/unexpose, `ProxyPlan` builds the route; the round trip is **not** performed | `sc/internal/svcproxy`, `core.handleSvcProxy` |
-| Local surface | loopback-only HTTP control API, `scctl` client, embedded web shell | `sc/internal/control`, `sc/ui`, `sc/cmd/scctl` |
-| Gateway half | vendored copy for e2e only | `e2e/gateway` |
+| Protocol v2 | schemas, login vectors, spec | `protos/`, `docs/PROTOCOL.md` |
+| Login and pairing | mutual Ed25519 proof, code compared on both sides, key rotation, reconnect | `sc/internal/protocol`, `identity` |
+| Tools | fixed commands, typed input, software detection, on/off per tool and workspace, the owner's own YAML tools | `sc/internal/jobs`, `capabilities`, `registry` |
+| Policy | off by default, workspaces, grants | `sc/internal/allowlist` |
+| Approvals | decided on the node only, checked again when given | `sc/internal/core/approvals.go` |
+| Audit | append-only JSONL, denials included | `sc/internal/audit` |
+| Local surface | `sc` commands, `scctl`, local page | `sc/internal/ctl`, `control`, `sc/ui` |
+| Mock gateway | reference for the real one, used by the e2e tests | `sc/internal/mockgateway`, `sc/cmd/sc-mock-gateway` |
 
-Not in this repo, do not attempt: the Python gateway module, the dashboard fleet
-view, Telegram delivery.
-
----
-
-## T1 — `run` job templates (Phase 4)
-
-**Status.** Implemented, and checked on macOS against the vendored gateway without a
-namespace. Not done until `e2e/run_e2e.sh` passes on Linux with 51 checks.
-
-**Why.** `jobs.RunnerBound` returns false for `run`, and `core.handleJobSubmit`
-records the job and says plainly that no runner is bound. This is the smallest
-end-to-end job path and it unlocks remote verification without a model.
-
-**Scope.**
-- Ship the template registry with the SC (spec open question 2: enforcement
-  belongs on the node). A template is `{name, argv, args schema, risk, timeout}`;
-  argv is a fixed argument vector, never a shell string. Start with `git.status`,
-  `git.diff`, `pytest.path`.
-- Validate submitted arguments against the template schema before spawning.
-- Spawn with `exec.CommandContext`, cwd inside a declared workspace scope, a
-  scrubbed environment (no keyring material), a timeout, and a stdout/stderr cap.
-- Stream output as `job.events` frames, advance the job through
-  `jobs.Manager.Advance`, and send `job.artifact` with the exit status and the
-  captured tail on completion.
-- Audit every submission, spawn, and terminal state.
-
-**Acceptance.**
-- `job.submit {type:"run", template:"git.status", workspace:"<in scope>"}` yields
-  `job.events` then `completed`, and the artifact carries the real exit code.
-- Unknown template → `not_found`. Argument outside the schema →
-  `invalid_arguments`. Workspace outside every scope → `scope_violation`.
-- Timeout kills the child and lands the job in `failed` with the reason.
-- A Go test with a fake binary proves spawn, env scrubbing, streaming, cancel and
-  timeout, and does not depend on `git` being installed.
-- `gofmt`, `go vet`, `go test ./...` and the e2e suite stay green.
+Not in this repo: the real gateway, the dashboard's settings page for clients, and
+Sarathy's `nodes`, `node_call` and `node_job` tools. `docs/PROTOCOL.md` section 10 is
+the list of what they need to do.
 
 ---
 
-## T2 — `sdd` job runner (Phase 4, the flagship)
+## T1 — Fixed-command jobs. Done
 
-**Why.** The spec's headline use case: "SDD job on node home-mac, workspace
-decode". Today the type exists and nothing runs.
-
-**Scope.**
-- A runner interface (`Start`, `Stream`, `Cancel`) so the real spawner and a fake
-  are interchangeable.
-- Real runner: spawn headless `opencode` in the workspace, environment assembled
-  from the node keyring (keys never enter a frame or the audit log), stdout and
-  stderr streamed as `job.events`, artifacts (diff, summary, exit code) returned
-  as `job.artifact`.
-- Bind `jobs.TypeSDD` to it; `RunnerBound` must return true.
-- Cancel must kill the process group, not just the child.
-
-**Acceptance.**
-- With a fake runner: submit → events → completed, and cancel → canceled, proven
-  by test.
-- With the real binary, a manual run against a throwaway repo is documented in
-  `docs/` and its output pasted into the commit message.
-- No keyring value appears in any frame, log line, or audit entry (grep the
-  captured test output for the fixture secret; assert absence).
+Protocol v2 replaced the first version of this. Commands are ordinary tools of kind
+`job` now, such as `git.status`.
 
 ---
 
-## T3 — Service proxy round trip (Phase 3 remainder)
+## T2 — Sandbox, then coding agents
 
-**Why.** `ProxyPlan` returns a route and the call stops there. The gateway's
-`mcp_bridge` cannot consume a node service until the node actually proxies.
+**Why.** The most wanted use is "let Claude Code work on this project on my Mac". The
+command would be fixed, but its input is a prompt to a model that can run commands
+itself. Without a sandbox that is a shell with extra steps. The same sandbox closes the
+gap in `docs/DESIGN.md` section 5 for tests and builds.
 
 **Scope.**
-- For `type: http`, perform the request against `127.0.0.1:<port>` with a method,
-  path and body from typed arguments, a timeout, a response size cap, and an
-  audit entry per call.
-- For `type: mcp`, forward the JSON-RPC POST unchanged and return the response.
-- Only exposed services are reachable; only loopback hosts are permitted; the
-  destination must equal the declared descriptor (no redirect to another port).
-- Refuse anything that is not a declared, exposed service with a typed error.
+- Run a job so that it can write only its workspace and a temporary folder, and cannot
+  read `~/.sarathyos` or reach the local page. Choose the mechanism per system and
+  write down what it does not cover.
+- Refuse to run a tool that needs the sandbox when the sandbox is unavailable.
+- Then add `claude.run`, `codex.run` and `opencode.run` as jobs that always ask, using
+  each program's own restricted mode as well.
 
-**Acceptance.**
-- A test HTTP server on a `freePort`-allocated port proves the round trip, the
-  size cap, the timeout, and the audit entry.
-- An unexposed service, a non-loopback host, and a path that escapes the declared
-  base return typed errors.
-- e2e gains a step (or a Go test if that is cleaner) showing a proxied call and
-  the refusal.
+**Done when.**
+- Tests show a sandboxed job failing to read the keyring, write outside the workspace,
+  and connect to the local page, and the same job succeeding inside its workspace.
+- A coding agent finishes a small task in a throwaway repo, started from the mock
+  gateway.
+- No keyring value appears in any message, log line or audit entry.
+
+---
+
+## T3 — Local services as tools
+
+**Why.** Services such as a local MCP server can be declared in `config.yaml`, but
+nothing can use them.
+
+**Scope.**
+- Each operation the owner lists becomes a named tool with typed input, like any other.
+  No general "send this request to that port" message.
+- Loopback only, no redirects, with a time limit, a size limit and an audit entry.
+
+**Done when.** A test server proves a call, the limits, and that an undeclared
+operation, another host and a redirect are refused.
 
 ---
 
@@ -152,43 +113,41 @@ keychain. The pairing key and job credentials deserve the OS store.
 
 ---
 
-## T6 — mTLS transport (Phase 6, cross-repo)
+## T6 — Key lifecycle. Done
 
-**Why.** Pairing keys are the v1 answer; the spec's end state is per-node
-certificates.
-
-**Scope.** Certificate issuance on pairing, pinning on both ends, rotation, and a
-compatibility path so a pairing-key node keeps working during migration. The
-gateway half lives in the private repo; this task needs a coordinated change and
-a protos bump.
-
-**Acceptance.** A certificate-authenticated node completes the same e2e steps as
-a pairing-key node, and a revoked certificate is refused at the handshake.
+Creating, pinning, rotating, revoking and replacing keys, for both the node and the
+gateway. This took the place of mTLS certificates. See `docs/PROTOCOL.md` section 3.
 
 ---
 
-## T7 — Docs and CI (cheap, do it early)
+## T7 — Linux run and CI
 
-- `docs/CAPABILITIES.md`: how to add a capability (schema, risk class, scope
-  re-check, audit entry, test) with `files.read` as the worked example.
-- Refresh `protos/README.md`: it predates the SC message set.
-- CI workflow: `gofmt -l`, `go vet`, `go test ./...` on every push. The namespace
-  e2e needs user namespaces and `slirp4netns`; if the runner cannot provide them,
-  run the suite locally and keep CI to unit tests, and say so in the workflow
-  comment.
+- Run `go test ./...` and `e2e/run_e2e.sh` on Linux, and try `service.status` and the
+  docker tools on a real host.
+- CI on every push, on Linux and macOS: `gofmt -l`, `go vet`, `go test ./...`. The e2e
+  tests need nothing special.
 
 ---
 
 ## T8 — iPhone SC via Shortcuts bridge (Phase 6, last)
 
-Design only until T1–T6 are done. On-demand wake, no always-on claim, capability
+Design only until T2 and T3 are done. On-demand wake, no always-on claim, capability
 surface limited to calendar, reminders, location, photos, HomeKit. Write
 `docs/IPHONE_SC.md` and stop there.
 
 ---
 
+## T9 — Meet the real gateway
+
+Waits for version 2 in the Sarathy repo.
+
+- Run the real client against it: pair, call, job, approve, revoke, rotate, reinstall.
+- Remove or refresh the version 1 leftovers listed in `e2e/README.md`.
+
+---
+
 ## Out of scope here
 
-- Gateway code, dashboard fleet view, Telegram approvals: private `sarathy` repo.
-- Editing `e2e/gateway/sarathy/*`: vendored, refreshed from the gateway repo.
+- Gateway code, the dashboard, Telegram delivery: the `sarathy` repo.
+- Editing `e2e/gateway/sarathy/*`: vendored.
 - Anything that lets the daemon accept an instruction to widen its own policy.

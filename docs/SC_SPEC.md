@@ -9,8 +9,12 @@
 > instead: **this repo** (`sarathyos`) holds the SC runtime (`sc/`), the protocol
 > schemas (`protos/`) and the e2e harness; the gateway half (`sarathy/sc/*.py`,
 > the dashboard fleet view) lives in the private `sarathy` repo on branch
-> `feat/sc-clients` and is vendored into `e2e/gateway/` for testing. Everything
-> else in this document stands as written.
+> `feat/sc-clients` and is vendored into `e2e/gateway/` for testing.
+>
+> **Superseded parts (2026-12-26).** This is the original vision. Where it differs,
+> [`PROTOCOL.md`](PROTOCOL.md) and [`DESIGN.md`](DESIGN.md) win: login and pairing,
+> the message list, where approvals happen (on the node, not through Telegram), and
+> node acceptance (in the dashboard's settings page).
 
 ---
 
