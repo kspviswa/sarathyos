@@ -570,6 +570,16 @@ ctl POST /reconnect '{"node":"e2e-node"}' >/dev/null
 RES="$(ctl POST /wait '{"node":"e2e-node","expect":"paired","timeout_s":30}')"
 check "node is trusted again after dialling back in" "True" "$(jsonq "$RES" 'd.get("ok")')"
 check "same node identity" "$BEFORE" "$(nodes_field id)"
+# paired_at survives a drop in the registry, so it cannot prove the node came
+# back. Only a call answered over the new socket can.
+AGAIN="False"
+for _ in $(seq 1 40); do
+  RES="$(ctl POST /call "{\"node\":\"e2e-node\",\"capability\":\"files.read\",\"arguments\":{\"path\":\"$SCOPE_DIR/allowed.txt\"},\"timeout_s\":5}")"
+  AGAIN="$(jsonq "$RES" '(d.get("result") or {}).get("ok", False)')"
+  [[ "$AGAIN" == "True" ]] && break
+  sleep 0.5
+done
+check "the reconnected node answers a tool call" "True" "$AGAIN"
 
 # ---------------------------------------------------------- 8. scctl in the ns
 

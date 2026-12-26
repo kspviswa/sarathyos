@@ -25,6 +25,15 @@ import (
 type fakeTransport struct {
 	mu   sync.Mutex
 	sent []protocol.Envelope
+	down bool
+}
+
+// setDown simulates the socket dropping. The transport object survives, exactly
+// as the real reconnecting client does.
+func (f *fakeTransport) setDown(down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.down = down
 }
 
 func (f *fakeTransport) Send(_ context.Context, t protocol.MessageType, id string, payload any) error {
@@ -34,6 +43,9 @@ func (f *fakeTransport) Send(_ context.Context, t protocol.MessageType, id strin
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.down {
+		return errors.New("fake: not connected")
+	}
 	f.sent = append(f.sent, protocol.Envelope{
 		V: protocol.Version, Type: t, ID: id, Node: "node-a",
 		TS: protocol.Now(), Payload: raw,
@@ -41,7 +53,11 @@ func (f *fakeTransport) Send(_ context.Context, t protocol.MessageType, id strin
 	return nil
 }
 
-func (f *fakeTransport) Connected() bool { return true }
+func (f *fakeTransport) Connected() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.down
+}
 
 func (f *fakeTransport) of(t protocol.MessageType) []protocol.Envelope {
 	f.mu.Lock()
@@ -639,6 +655,7 @@ func TestNoteDisconnectedClearsParkedApprovals(t *testing.T) {
 	if len(h.core.PendingApprovals()) != 1 {
 		t.Fatal("precondition: one pending approval")
 	}
+	h.fx.setDown(true)
 	h.core.NoteDisconnected("link lost")
 	if len(h.core.PendingApprovals()) != 0 {
 		t.Fatal("a dropped link must not leave approvals pending forever")
@@ -652,6 +669,31 @@ func TestNoteDisconnectedClearsParkedApprovals(t *testing.T) {
 	}
 	if snap["last_error"] != "link lost" {
 		t.Fatalf("last_error = %v", snap["last_error"])
+	}
+}
+
+// The transport is attached once, at daemon start. If a drop detached it, every
+// reconnect would fail its own hello and the node would be lost until restart.
+func TestNodeServesCallsAgainAfterAReconnect(t *testing.T) {
+	h := newHarness(t)
+	h.allowRead()
+	target := filepath.Join(h.ws, "a.txt")
+	if err := os.WriteFile(target, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.fx.setDown(true)
+	h.core.NoteDisconnected("link lost")
+	h.fx.setDown(false)
+	h.core.NoteConnected()
+	if err := h.core.OnConnected(context.Background()); err != nil {
+		t.Fatalf("the reconnect handshake failed: %v", err)
+	}
+	if err := h.core.Handle(context.Background(),
+		h.toolCall("call-again", "files.read", map[string]any{"path": target})); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.lastResult(t); !res.OK || res.CallID != "call-again" {
+		t.Fatalf("result after reconnect = %+v", res)
 	}
 }
 

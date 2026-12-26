@@ -237,7 +237,10 @@ func (c *Core) NoteDisconnected(reason string) {
 	c.mu.Lock()
 	was := c.state
 	c.state = StateDisconnected
-	c.transport = nil
+	// The transport stays attached: it is the reconnecting client, not one
+	// socket, and it is attached exactly once. Clearing it here made every
+	// reconnect fail its own hello, so one dropped socket stranded the node
+	// until the daemon was restarted.
 	c.lastError = reason
 	c.pendingCalls = map[string]pendingCall{}
 	c.pendingAppr = map[string]pendingApproval{}
@@ -1102,8 +1105,9 @@ func (c *Core) Snapshot() map[string]any {
 	pairedAt := c.pairedAt
 	sessionID := c.opts.SessionID
 	node, name := c.opts.Node, c.opts.Name
-	transported := c.transport != nil
+	tp := c.transport
 	c.mu.RUnlock()
+	transported := tp != nil && tp.Connected()
 
 	return map[string]any{
 		"node":                 node,
