@@ -1,6 +1,8 @@
 package svcproxy
 
 import (
+	"fmt"
+	"net"
 	"testing"
 )
 
@@ -62,9 +64,27 @@ func TestUnexpose(t *testing.T) {
 	}
 }
 
+// freePort returns a loopback port that nothing is listening on: bind :0, read
+// the port the kernel chose, close it. Hard-coding a port (8888 was the original
+// value) made this test fail on any host that happened to run a service there —
+// searxng on 8888 is the normal case on a Sarathy node.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	return port
+}
+
 func TestProxyPlanOnlyForExposedServices(t *testing.T) {
+	port := freePort(t)
 	r := New()
-	_ = r.Declare(Descriptor{Name: "s", Port: 8888, Type: TypeHTTP})
+	_ = r.Declare(Descriptor{Name: "s", Port: port, Type: TypeHTTP})
 	if _, err := r.ProxyPlan("s", "/search"); err == nil {
 		t.Fatal("an unexposed service must not be proxied")
 	}
@@ -75,10 +95,12 @@ func TestProxyPlanOnlyForExposedServices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan["endpoint"] != "http://127.0.0.1:8888/search" {
-		t.Fatalf("plan = %v", plan)
+	want := fmt.Sprintf("http://127.0.0.1:%d/search", port)
+	if plan["endpoint"] != want {
+		t.Fatalf("plan = %v, want endpoint %q", plan, want)
 	}
-	// Nothing is listening in the test, so readiness must be reported false.
+	// Nothing is listening on the port we just released, so readiness must be
+	// reported false.
 	if plan["ready"] != false {
 		t.Fatalf("ready = %v", plan["ready"])
 	}
