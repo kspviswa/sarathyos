@@ -43,8 +43,14 @@ func TestFilesReadReadsInsideScope(t *testing.T) {
 	if doc["truncated"] != false {
 		t.Fatalf("truncated = %v", doc["truncated"])
 	}
-	if doc["path"] != target {
-		t.Fatalf("path = %v, want %v", doc["path"], target)
+	// The adapter reports the symlink-resolved path, and macOS temp dirs live
+	// behind one (/var -> /private/var).
+	want, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc["path"] != want {
+		t.Fatalf("path = %v, want %v", doc["path"], want)
 	}
 }
 
