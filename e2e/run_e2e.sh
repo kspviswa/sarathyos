@@ -30,8 +30,14 @@ set -Eeuo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$HERE/.." && pwd)"
 SC_DIR="$ROOT/sc"
-SARATHY_DIR="${SARATHY_DIR:-$(cd -- "$HERE/../.." && pwd)/sarathy}"
 PROTOS_DIR="$ROOT/protos"
+
+# The gateway half of SC (the Python module ``sarathy.sc``) is vendored under
+# e2e/gateway so this repository can run its own end-to-end proof without a
+# checkout of the private gateway repo. Point --gateway-repo (or SARATHY_DIR) at
+# a real sarathy checkout to exercise the live module instead.
+GATEWAY_FIXTURE="$HERE/gateway"
+SARATHY_DIR="${SARATHY_DIR:-$GATEWAY_FIXTURE}"
 
 KEEP=0
 HEARTBEAT=3
@@ -41,10 +47,16 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --keep) KEEP=1; shift ;;
     --heartbeat) HEARTBEAT="$2"; shift 2 ;;
+    --gateway-repo) SARATHY_DIR="$2"; shift 2 ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
+
+SARATHY_DIR="$(cd -- "$SARATHY_DIR" && pwd)"
+# ``import sarathy`` must resolve to the chosen gateway tree, not to anything
+# installed in the interpreter's site-packages.
+export PYTHONPATH="$SARATHY_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 # ------------------------------------------------------------------ reporting
 
@@ -135,14 +147,31 @@ else
   exit 127
 fi
 
-# The gateway runs from the project venv; fall back to the system interpreter so
-# the harness is not silently broken on a machine without one.
-if [[ -x "$SARATHY_DIR/.venv/bin/python" ]]; then
+# Interpreter for the gateway half, in order of preference: an explicit $PYTHON,
+# the gateway tree's own venv (a real sarathy checkout), then the system python3.
+if [[ -n "${PYTHON:-}" ]]; then
+  PYTHON="$(command -v "$PYTHON" || echo "$PYTHON")"
+elif [[ -x "$SARATHY_DIR/.venv/bin/python" ]]; then
   PYTHON="$SARATHY_DIR/.venv/bin/python"
-  PYTHON_BIN="$PYTHON"
 else
   PYTHON="$(command -v python3)"
-  PYTHON_BIN="$PYTHON"
+fi
+PYTHON_BIN="$PYTHON"
+
+# The gateway module needs these; failing here is better than failing at import
+# time halfway through the run, and the fix is one command.
+if ! "$PYTHON" -c 'import aiohttp, jsonschema, loguru, referencing' >/dev/null 2>&1; then
+  cat >&2 <<EOF
+FATAL: $PYTHON cannot import aiohttp, jsonschema, loguru or referencing.
+       Build an e2e venv once, then re-run:
+
+         python3 -m venv .venv-e2e
+         .venv-e2e/bin/pip install -r "$GATEWAY_FIXTURE/requirements.txt"
+         PYTHON=.venv-e2e/bin/python ./e2e/run_e2e.sh
+
+       (or pass --gateway-repo <sarathy checkout> to use its own .venv)
+EOF
+  exit 127
 fi
 
 # ------------------------------------------------------------------- cleanup
