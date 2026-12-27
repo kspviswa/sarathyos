@@ -1,17 +1,15 @@
-// Package ui is the SC shell — the webview frontend that replaces the Tauri
-// wrapper on hosts without a Rust toolchain (job spec section F).
+// Package ui is the client's local page (docs/DESIGN.md section 7).
 //
 // Design constraints, in order of importance:
 //
-//  1. **Tauri-ready.** No bundler, no framework, no CDN. Plain HTML + CSS + ES
-//     modules, embedded in the binary. `tauri build` can wrap this directory with
-//     zero UI changes; the only host-specific value is apiBase in app.js.
-//  2. **Local-only.** Every request goes to the daemon control surface on
-//     127.0.0.1 (spec section 8.5). The shell never talks to the gateway — it has
-//     no code path that could.
+//  1. **One page for every host.** No bundler, no framework, no CDN: plain HTML, CSS
+//     and ES modules, embedded in the binary. A browser and the Mac app show the
+//     same files; the app adds only the system's folder picker.
+//  2. **Local-only.** Every request goes to the daemon's control surface on
+//     127.0.0.1. The page has no code path that could reach the gateway.
 //  3. **Honest.** Screens render the daemon's real state, including "not paired",
-//     "no grants", "daemon link down". Empty states are first-class, not a
-//     loading spinner that never resolves.
+//     "no grants" and "not found". Empty states are first-class, not a loading
+//     spinner that never resolves.
 package ui
 
 import (

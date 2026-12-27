@@ -67,13 +67,7 @@ html, body {
   background: var(--bg-sunken);
 }
 
-.brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, var(--accent), #a78bfa);
-  flex: none;
-}
+.brand-mark { width: 28px; height: 28px; color: #f0924f; flex: none; }
 
 .brand-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
 .brand-name { font-weight: 650; letter-spacing: 0.01em; }
@@ -363,3 +357,35 @@ html, body {
   overflow-wrap: anywhere;
   font-size: 12px;
 }
+
+/* Forms and one-line groups of controls. */
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+td > .row { margin-top: 0; justify-content: flex-end; }
+.say { margin: 0; font-size: 13px; color: var(--fg-dim); overflow-wrap: anywhere; }
+.text {
+  flex: 1 1 260px;
+  min-width: 0;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-sunken);
+  color: var(--fg);
+}
+.text:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn-main { border-color: var(--accent); color: var(--fg); }
+
+.code {
+  font-family: var(--mono);
+  font-size: 30px;
+  letter-spacing: 0.08em;
+  padding: 6px 0 10px;
+  user-select: text;
+}
+
+.switches { display: flex; flex-direction: column; gap: 5px; }
+.switch { display: flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
+.switch input { accent-color: var(--accent); margin: 0; }
+.switch:has(input:disabled) { color: var(--fg-faint); cursor: default; }
+.say + .table { margin-top: 14px; }

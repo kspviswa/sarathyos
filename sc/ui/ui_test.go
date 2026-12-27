@@ -31,13 +31,13 @@ func TestShellHasEverySpecScreen(t *testing.T) {
 	js := read(t, "app.js")
 	// Approvals are answered here, so losing that screen would leave requests stuck.
 	for _, screen := range []string{
-		"Status", "Approvals", "Tools", "Grants", "Jobs", "Logs",
+		"Status", "Approvals", "Folders", "Tools", "Grants", "Jobs", "Logs",
 	} {
 		if !strings.Contains(js, screen) {
 			t.Errorf("shell is missing the %q screen", screen)
 		}
 	}
-	for _, id := range []string{"status", "approvals", "tools", "grants", "jobs", "logs"} {
+	for _, id := range []string{"status", "approvals", "folders", "tools", "grants", "jobs", "logs"} {
 		if !strings.Contains(js, `id: "`+id+`"`) {
 			t.Errorf("no route for screen %q", id)
 		}

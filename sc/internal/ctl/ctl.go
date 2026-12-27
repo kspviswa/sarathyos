@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -29,6 +30,11 @@ const Commands = `Managing a running client (add --json for machine-readable out
   tools                                    every tool, on or off
   tools on <tool> [--workspace NAME]...    let the gateway use a tool
   tools off <tool>
+  folders                                  shared folders and what is excluded
+  folders add <path> [--name NAME]         share a folder; no tool is on for it yet
+  folders remove <name>                    stop sharing it
+  folders exclude <path>                   keep a folder or file inside one out of reach
+  folders include <path>                   undo that
   approvals                                requests waiting for you
   approve <id> [--for 8h | --always]       allow one, or also later ones like it
   deny <id>
@@ -150,6 +156,8 @@ func Run(prog string, args []string) error {
 		return cmdStatus(c, *asJSON)
 	case "tools", "ls":
 		return cmdTools(c, rest, *asJSON)
+	case "folders":
+		return cmdFolders(c, rest, *asJSON)
 	case "approvals":
 		return cmdApprovals(c, *asJSON)
 	case "approve", "deny":
@@ -282,7 +290,7 @@ func cmdSetTool(c *client, args []string) error {
 	on, name := args[0] == "on", args[1]
 	fs := flag.NewFlagSet("tools "+args[0], flag.ContinueOnError)
 	var workspaces stringList
-	fs.Var(&workspaces, "workspace", "a workspace name from config.yaml; repeat for several (default: all)")
+	fs.Var(&workspaces, "workspace", "the name of a shared folder; repeat for several (default: all)")
 	if err := fs.Parse(args[2:]); err != nil {
 		return err
 	}
@@ -291,6 +299,72 @@ func cmdSetTool(c *client, args []string) error {
 	}
 	return change(c, "/api/tools", map[string]any{"name": name, "on": on, "workspaces": []string(workspaces)},
 		name+" is now "+args[0]+".")
+}
+
+func cmdFolders(c *client, args []string, asJSON bool) error {
+	usage := errors.New("usage: folders [add <path> [--name NAME] | remove <name> | exclude <path> | include <path>]")
+	if len(args) == 0 {
+		return listFolders(c, asJSON)
+	}
+	if len(args) < 2 {
+		return usage
+	}
+	target := args[1]
+	path := target
+	if !strings.HasPrefix(path, "~") {
+		abs, err := filepath.Abs(path) // the client runs somewhere else
+		if err != nil {
+			return err
+		}
+		path = abs
+	}
+	if args[0] == "add" {
+		fs := flag.NewFlagSet("folders add", flag.ContinueOnError)
+		name := fs.String("name", "", "what the gateway calls it (default: made from the folder's name)")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return usage
+		}
+		return change(c, "/api/folders", map[string]any{"path": path, "name": *name},
+			"Shared. No tool is on for it yet; see 'sc tools on'.")
+	}
+	if len(args) > 2 {
+		return usage
+	}
+	switch args[0] {
+	case "remove":
+		return change(c, "/api/folders/remove", map[string]any{"name": target}, "No longer shared.")
+	case "exclude":
+		return change(c, "/api/folders/exclude", map[string]any{"path": path}, "Excluded.")
+	case "include":
+		return change(c, "/api/folders/include", map[string]any{"path": path}, "Included again.")
+	}
+	return usage
+}
+
+func listFolders(c *client, asJSON bool) error {
+	rows, printed, err := list(c, "/api/folders", "folders", asJSON)
+	if err != nil || printed {
+		return err
+	}
+	if len(rows) == 0 {
+		fmt.Println("No folder is shared. Add one with 'sc folders add <path>'.")
+	}
+	for _, f := range rows {
+		note := ""
+		if f["missing"] == true {
+			note = "  (not found)"
+		}
+		fmt.Printf("%s  %s%s\n", str(f["name"]), str(f["path"]), note)
+		excluded, _ := f["excluded"].([]any)
+		for _, raw := range excluded {
+			x, _ := raw.(map[string]any)
+			fmt.Printf("    excluded: %s\n", str(x["name"]))
+		}
+	}
+	return nil
 }
 
 func cmdApprovals(c *client, asJSON bool) error {

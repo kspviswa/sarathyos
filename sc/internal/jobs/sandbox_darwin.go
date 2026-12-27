@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"sarathyos/sc/internal/folders"
 )
 
 // sandboxExec is deprecated by Apple but still what the system's own tools and
@@ -106,6 +108,14 @@ func sandboxArgv(c Command, program, tmp string) ([]string, error) {
 			h = real
 		}
 		rule("(deny file-read-data file-read-metadata file-write* (subpath %s))", h)
+	}
+	for _, x := range c.Sandbox.Excluded {
+		rule("(deny file-read-data file-read-metadata file-write* (subpath %s))", x)
+		// The rule above follows the name, so moving or cloning a folder above it
+		// would bring the contents out under another one.
+		for _, parent := range folders.Between(c.Dir, x) {
+			rule("(deny file-write-unlink file-clone (literal %s))", parent)
+		}
 	}
 
 	argv := append([]string{sandboxExec}, params...)

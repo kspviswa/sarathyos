@@ -35,6 +35,7 @@ const (
 	ActionJobEvent     = "job.event"
 	ActionSvcEvent     = "svc.event"
 	ActionConnection   = "connection"
+	ActionFolder       = "folder.change"
 )
 
 // Outcome of a recorded decision.

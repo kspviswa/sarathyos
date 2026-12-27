@@ -202,3 +202,56 @@ func TestX(t *testing.T) {
 		t.Fatalf("%s\n%s", res.Detail, res.Tail)
 	}
 }
+
+// The excluded folder sits inside the one place a job may read and write, so every
+// way of getting its contents under another name counts.
+func TestExcludedPartsStayOutOfReach(t *testing.T) {
+	clone := `/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).clonefile(b"src", b"copy", 0)'; cat copy/keys/id`
+	for name, script := range map[string]string{
+		"reading it":              `cat src/keys/id`,
+		"spelling it differently": `cat SRC/Keys/id`,
+		"through a symlink":       `ln -s src/keys l; cat l/id`,
+		"through a hard link":     `ln src/keys/id h; cat h`,
+		"moving it":               `mv src/keys k; cat k/id`,
+		"moving its parent":       `mv src moved; cat moved/keys/id`,
+		"moving two levels up":    `mv deep d; cat d/er/keys/id`,
+		"cloning its parent":      clone,
+		"an excluded file":        `cat .env`,
+		"moving that file":        `mv .env e; cat e`,
+	} {
+		for _, open := range []bool{true, false} {
+			r := newSandboxRig(t)
+			r.open = open
+			for _, f := range []string{"src/keys/id", "deep/er/keys/id", ".env"} {
+				path := filepath.Join(r.ws, f)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("SECRETVALUE"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.box.Excluded = []string{
+				filepath.Join(r.ws, "src/keys"), filepath.Join(r.ws, "deep/er/keys"), filepath.Join(r.ws, ".env"),
+			}
+			got := strings.Contains(r.sh(script).Tail, "SECRETVALUE")
+			if open && !got {
+				t.Errorf("%s: proves nothing, it fails even without a sandbox", name)
+			}
+			if !open && got {
+				t.Errorf("%s: the job read what the owner excluded", name)
+			}
+		}
+	}
+	r := newSandboxRig(t)
+	if err := os.MkdirAll(filepath.Join(r.ws, "src", "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.box.Excluded = []string{filepath.Join(r.ws, "src", "keys")}
+	if res := r.sh(`echo x > src/new && mkdir src/d && mv src/new src/d/ && echo x > src/keys/planted; cat src/d/new`); !strings.Contains(res.Tail, "x") {
+		t.Errorf("ordinary work beside it broke: %q", res.Tail)
+	}
+	if _, err := os.Stat(filepath.Join(r.ws, "src", "keys", "planted")); err == nil {
+		t.Error("the job wrote into the excluded folder")
+	}
+}

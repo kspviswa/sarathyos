@@ -28,6 +28,7 @@ import (
 
 	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/audit"
+	"sarathyos/sc/internal/folders"
 	"sarathyos/sc/internal/jobs"
 	"sarathyos/sc/internal/protocol"
 	"sarathyos/sc/internal/registry"
@@ -67,8 +68,10 @@ type Options struct {
 	Jobs       *jobs.Manager
 	// Templates holds the commands behind kind=job tools. Nil refuses every job.
 	Templates *jobs.Templates
-	// Workspaces maps the names the gateway may use to folders on this machine.
+	// Workspaces maps the names the gateway may use to folders on this machine, and
+	// Excluded lists what stays out of reach inside them. SetFolders replaces both.
 	Workspaces map[string]string
+	Excluded   []string
 	// NeutralDir is where a command that needs no workspace runs.
 	NeutralDir string
 	// ControlPort and Private are what a sandboxed job must never reach: this
@@ -106,7 +109,12 @@ type Core struct {
 	now   func() time.Time
 	start time.Time
 
-	mu          sync.RWMutex
+	mu         sync.RWMutex
+	workspaces map[string]string
+	excluded   []string
+	// folderRev changes with every SetFolders, so a job planned under the old
+	// folders cannot start under the new ones.
+	folderRev   int
 	transport   Transport
 	state       string
 	lastError   string
@@ -169,6 +177,7 @@ func New(opts Options) (*Core, error) {
 		opts: opts, reg: opts.Registry, pol: opts.Policy, aud: opts.Audit, jb: opts.Jobs,
 		log: opts.Logger, now: opts.Now, start: opts.Now(), state: StateUnpaired,
 		approvals: map[string]*approval{}, running: map[string]*runningJob{},
+		workspaces: opts.Workspaces, excluded: opts.Excluded,
 	}
 	if opts.Paired {
 		c.state = StateDisconnected
@@ -269,7 +278,7 @@ func (c *Core) Offer() []map[string]any {
 		if !entry.Enabled || capability.State != registry.StateEnabled || capability.Risk == registry.RiskDeny {
 			continue
 		}
-		names := c.WorkspaceNames(entry.Scopes)
+		names := c.UsableIn(capability, c.WorkspaceNames(entry.Scopes))
 		if capability.NeedsWorkspace && len(names) == 0 {
 			continue
 		}
@@ -282,7 +291,8 @@ func (c *Core) Offer() []map[string]any {
 // WorkspaceNames translates folders back to the names the owner gave them.
 func (c *Core) WorkspaceNames(paths []string) []string {
 	out := []string{}
-	for name, path := range c.opts.Workspaces {
+	workspaces, _, _ := c.folders()
+	for name, path := range workspaces {
 		for _, p := range paths {
 			if p == path {
 				out = append(out, name)
@@ -381,20 +391,26 @@ func (c *Core) lookup(name, kind string, args map[string]any) (registry.Capabili
 
 // location is where a request acts: the workspace root, and the exact resource
 // policy is asked about.
-type location struct{ root, resource string }
+type location struct {
+	root, resource string
+	// excluded are the paths under root that stay out of reach.
+	excluded  []string
+	folderRev int
+}
 
 // locate turns a workspace name into a folder on this machine.
 func (c *Core) locate(declared registry.Capability, workspace string, args map[string]any) (location, error) {
+	workspaces, excluded, rev := c.folders()
 	if !declared.NeedsWorkspace {
 		if workspace != "" {
 			return location{}, fmt.Errorf("%w: %s does not take a workspace", registry.ErrInvalidArgument, declared.Name)
 		}
-		return location{}, nil
+		return location{folderRev: rev}, nil
 	}
 	if workspace == "" {
 		return location{}, fmt.Errorf("%w: %s needs a workspace", registry.ErrInvalidArgument, declared.Name)
 	}
-	path, ok := c.opts.Workspaces[workspace]
+	path, ok := workspaces[workspace]
 	if !ok {
 		return location{}, fmt.Errorf("%w: this node has no workspace named %q", registry.ErrNotFound, workspace)
 	}
@@ -405,6 +421,11 @@ func (c *Core) locate(declared registry.Capability, workspace string, args map[s
 	if st, err := os.Stat(root); err != nil || !st.IsDir() {
 		return location{}, fmt.Errorf("%w: workspace %q is not a folder on this node", registry.ErrNotFound, workspace)
 	}
+	out := hidden(root, excluded)
+	if len(out) > 0 && !declared.KeepsOut {
+		return location{}, fmt.Errorf("%w: %s cannot be kept out of the excluded parts of workspace %q",
+			registry.ErrDisabled, declared.Name, workspace)
+	}
 	resource := root
 	if rel, ok := args["path"].(string); ok {
 		if filepath.IsAbs(rel) || rel == "~" || strings.HasPrefix(rel, "~/") {
@@ -414,8 +435,11 @@ func (c *Core) locate(declared registry.Capability, workspace string, args map[s
 		if !allowlist.Contains(root, resource) {
 			return location{}, fmt.Errorf("%w: %s is outside the workspace", registry.ErrScopeViolation, rel)
 		}
+		if folders.InAny(out, resource) {
+			return location{}, fmt.Errorf("%w: %s is excluded by this node's owner", registry.ErrScopeViolation, rel)
+		}
 	}
-	return location{root: root, resource: resource}, nil
+	return location{root: root, resource: resource, excluded: out, folderRev: rev}, nil
 }
 
 // runCall is the tool.call path: validate, locate, Evaluate, run, answer.
@@ -492,7 +516,7 @@ func (c *Core) invoke(ctx context.Context, p toolRequest, loc location, decision
 	if path, ok := p.Arguments["path"].(string); ok {
 		entry.Fields = map[string]any{"path": path}
 	}
-	data, err := adapter.Invoke(ctx, registry.Context{Node: c.opts.Node, Call: p.CallID, Scope: loc.root}, p.Arguments)
+	data, err := adapter.Invoke(ctx, registry.Context{Node: c.opts.Node, Call: p.CallID, Scope: loc.root, Excluded: loc.excluded}, p.Arguments)
 	if err != nil {
 		entry.Action, entry.Outcome, entry.Detail = audit.ActionCapability, audit.OutcomeBlocked, err.Error()
 	}

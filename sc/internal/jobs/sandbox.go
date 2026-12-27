@@ -28,6 +28,8 @@ type Sandbox struct {
 	ControlPort int
 	// Hidden are the client's own files, refused even if something above allows them.
 	Hidden []string
+	// Excluded are paths inside the workspace the owner keeps out of reach.
+	Excluded []string
 }
 
 // ErrNoSandbox means this system cannot confine a job. Callers refuse the job:

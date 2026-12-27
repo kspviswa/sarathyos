@@ -86,12 +86,26 @@ sc tools on git.status --workspace app
 sc tools off git.status
 ```
 
-**Workspaces** are names for folders in `config.yaml`. The gateway sees only the names.
+**Workspaces** are the folders you share. Each has a name, and the gateway sees only
+that. Use the Folders screen, the commands below, or `config.yaml`. Changes take effect at
+once and are saved to that file.
 
-```yaml
-workspaces:
-  app: ~/ws/app
+```bash
+sc folders add ~/ws/app
+sc folders exclude ~/ws/app/.env
+sc folders remove app
 ```
+
+- A folder you add starts with **no tool on**. Removing one stops its jobs and forgets
+  what you allowed there, so sharing it again starts from nothing.
+- The client refuses a folder that contains its own files, which rules out your home
+  folder.
+- **Excluding** a folder or file inside a workspace puts it out of reach of `files.read`,
+  `files.write`, and tools in the sandbox (section 5). Links, other spellings, and moving
+  or copying the folder above it do not get around that.
+- Tools outside the sandbox (`git.*`, `xcode.*` and your own) cannot be held to an
+  exclusion. They are therefore **unavailable in any workspace that has one**. The `.git`
+  folder above an excluded path is out of reach too, because it holds copies.
 
 **Coding agents.** `claude.run` and `opencode.run` hand a prompt to Claude Code or
 opencode, which read and edit files in one workspace. They run in the sandbox (section
@@ -128,7 +142,7 @@ sc approve <id> --for 8h   # and later ones for this tool and workspace
 sc deny <id>
 ```
 
-The same buttons are on the node's local page, `http://127.0.0.1:17871/`.
+The same buttons are on the local page and in the Mac app (section 7).
 
 The gateway learns that a request is waiting and how it ended, so Sarathy or Telegram
 can tell you. It cannot answer. An approval is checked again at the moment you give it,
@@ -196,3 +210,14 @@ It works on macOS. Linux is not written yet, so these four tools are refused the
   can read, not yet in the system keychain (`ToDo.md`, T5).
 - **A stolen gateway.** It can call tools that do not ask, and read what they return. It
   cannot turn on tools, approve requests or leave the workspaces.
+- **Excluded files that were copied earlier.** An exclusion covers a path, not its
+  contents. A build output or log elsewhere in the workspace may repeat them.
+
+## 7. The local page and the Mac app
+
+The page at `http://127.0.0.1:17871/` shows the client's state and has the owner's
+controls: pairing, folders, tools, approvals and grants. It is served to this machine
+only, and refuses requests made by other websites.
+
+The Mac app shows the same page in a window and adds a menu bar icon, start and stop, and
+the system's folder picker. See `MAC_APP.md`.

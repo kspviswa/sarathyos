@@ -35,8 +35,9 @@ type jobRequest = protocol.JobSubmitPayload
 
 // runningJob is the handle job.cancel and shutdown use.
 type runningJob struct {
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	workspace string
 }
 
 // handleJobSubmit records a job and starts it, parks it or refuses it.
@@ -101,6 +102,7 @@ func (c *Core) planJob(req jobRequest) (jobs.Command, location, error) {
 			return jobs.Command{}, loc, fmt.Errorf("%w: %w", registry.ErrDisabled, err)
 		}
 		cmd.Sandbox.ControlPort, cmd.Sandbox.Hidden = c.opts.ControlPort, c.opts.Private
+		cmd.Sandbox.Excluded = loc.excluded
 	}
 	if len(tpl.Keys) > 0 {
 		var name, value string
@@ -132,7 +134,7 @@ func (c *Core) admitJob(req jobRequest, approvalID string) {
 	})
 	switch decision.Code {
 	case allowlist.CodeAllow:
-		c.startJob(req, cmd, decision)
+		c.startJob(req, cmd, loc.folderRev, decision)
 	case allowlist.CodeNeedsApproval:
 		// State first: the owner may answer the moment the request is visible.
 		c.moveJob(req.JobID, jobs.StateInputRequired, decision.Reason, protocol.CodeNeedsApproval, nil)
@@ -153,10 +155,16 @@ func (c *Core) admitJob(req jobRequest, approvalID string) {
 }
 
 // startJob spawns the command in the background.
-func (c *Core) startJob(req jobRequest, cmd jobs.Command, decision allowlist.Decision) {
+func (c *Core) startJob(req jobRequest, cmd jobs.Command, folderRev int, decision allowlist.Decision) {
 	runCtx, cancel := context.WithCancelCause(c.jobCtx)
-	handle := &runningJob{cancel: cancel, done: make(chan struct{})}
+	handle := &runningJob{cancel: cancel, done: make(chan struct{}), workspace: req.Workspace}
 	c.mu.Lock()
+	if folderRev != c.folderRev {
+		c.mu.Unlock()
+		cancel(nil)
+		c.endJob(req.JobID, jobs.StateFailed, "the owner changed the folders on this node; try again", protocol.CodeDenied, nil)
+		return
+	}
 	if len(c.running) >= maxRunning {
 		c.mu.Unlock()
 		cancel(nil)

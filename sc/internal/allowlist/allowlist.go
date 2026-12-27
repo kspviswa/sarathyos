@@ -309,7 +309,7 @@ func (e *Engine) SetAllowlist(entry Entry) error {
 			"allowlist: %s is risk=deny and can never be allowlisted (spec 6.1)", entry.Capability)
 	}
 	if cap.NeedsWorkspace && len(cap.Scopes) == 0 {
-		return fmt.Errorf("%s works inside a workspace and none is configured; add one under workspaces: in config.yaml",
+		return fmt.Errorf("%s works inside a workspace and no folder is shared; add one with 'sc folders add <path>'",
 			entry.Capability)
 	}
 	if !cap.NeedsWorkspace && len(entry.Scopes) > 0 {
@@ -345,6 +345,40 @@ func (e *Engine) RemoveAllowlist(capability string) error {
 	if !existed {
 		return fmt.Errorf("allowlist: %s is not allowlisted", capability)
 	}
+	return e.persist()
+}
+
+// DropScope forgets everything the owner allowed in one folder: rows for it are
+// removed and grants for it revoked. A row left with no folder goes entirely,
+// because an empty list would mean "every folder".
+func (e *Engine) DropScope(scope string) error {
+	now := e.opts.Now().Format(TimeLayout)
+	e.mu.Lock()
+	for name, entry := range e.entries {
+		kept := []string{}
+		for _, s := range entry.Scopes {
+			if s != scope {
+				kept = append(kept, s)
+			}
+		}
+		if len(kept) == len(entry.Scopes) {
+			continue
+		}
+		if len(kept) == 0 {
+			delete(e.entries, name)
+			continue
+		}
+		entry.Scopes = kept
+		e.entries[name] = entry
+	}
+	for i := range e.grants {
+		g := &e.grants[i]
+		if g.Scope != nil && *g.Scope == scope && (g.Revoked == nil || !*g.Revoked) {
+			yes := true
+			g.Revoked, g.RevokedAt = &yes, &now
+		}
+	}
+	e.mu.Unlock()
 	return e.persist()
 }
 

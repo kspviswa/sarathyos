@@ -85,6 +85,21 @@ type Backend interface {
 	Logs(limit int) ([]audit.Entry, error)
 	// Services returns node-local service descriptors.
 	Services() []map[string]any
+	// Folders lists shared folders and what is excluded inside them.
+	Folders() map[string]any
+	// AddFolder, RemoveFolder, Exclude and Include change that.
+	AddFolder(path, name string) error
+	RemoveFolder(name string) error
+	Exclude(path string) error
+	Include(path string) error
+	// Pairing says how joining a gateway is going.
+	Pairing() map[string]any
+	// StartPairing asks a gateway to accept this node.
+	StartPairing(gateway string) error
+	// ConfirmPairing is the owner's answer to "did the dashboard show this code?".
+	ConfirmPairing(code string, same bool) error
+	// CancelPairing stops asking.
+	CancelPairing()
 	// Unpair forgets the gateway.
 	Unpair() error
 	// RotateKey replaces the node's key.
@@ -218,6 +233,15 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/jobs", s.handleJobs)
 	mux.HandleFunc("GET /api/logs", s.handleLogs)
 	mux.HandleFunc("GET /api/services", s.handleServices)
+	mux.HandleFunc("GET /api/folders", s.handleFolders)
+	mux.HandleFunc("POST /api/folders", s.handleAddFolder)
+	mux.HandleFunc("POST /api/folders/remove", s.handleRemoveFolder)
+	mux.HandleFunc("POST /api/folders/exclude", s.handleExclude)
+	mux.HandleFunc("POST /api/folders/include", s.handleInclude)
+	mux.HandleFunc("GET /api/pairing", s.handlePairing)
+	mux.HandleFunc("POST /api/pairing", s.handleStartPairing)
+	mux.HandleFunc("POST /api/pairing/confirm", s.handleConfirmPairing)
+	mux.HandleFunc("POST /api/pairing/cancel", s.handleCancelPairing)
 	mux.HandleFunc("POST /api/unpair", s.handleUnpair)
 	mux.HandleFunc("POST /api/rotate-key", s.handleRotateKey)
 	mux.HandleFunc("GET /assets/", s.handleAsset)
@@ -392,6 +416,67 @@ func (s *Server) handleGrantRevoke(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	s.apply(w, r, &req, func() error { return s.backend.RevokeGrant(req.ID) })
+}
+
+func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.backend.Folders())
+}
+
+func (s *Server) handleAddFolder(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.AddFolder(req.Path, req.Name) })
+}
+
+func (s *Server) handleRemoveFolder(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.RemoveFolder(req.Name) })
+}
+
+type pathRequest struct {
+	Path string `json:"path"`
+}
+
+func (s *Server) handleExclude(w http.ResponseWriter, r *http.Request) {
+	var req pathRequest
+	s.apply(w, r, &req, func() error { return s.backend.Exclude(req.Path) })
+}
+
+func (s *Server) handleInclude(w http.ResponseWriter, r *http.Request) {
+	var req pathRequest
+	s.apply(w, r, &req, func() error { return s.backend.Include(req.Path) })
+}
+
+func (s *Server) handlePairing(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.backend.Pairing())
+}
+
+func (s *Server) handleStartPairing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Gateway string `json:"gateway"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.StartPairing(req.Gateway) })
+}
+
+func (s *Server) handleConfirmPairing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+		Same *bool  `json:"same"`
+	}
+	s.apply(w, r, &req, func() error {
+		if req.Same == nil {
+			return errors.New("same must be true or false")
+		}
+		return s.backend.ConfirmPairing(req.Code, *req.Same)
+	})
+}
+
+func (s *Server) handleCancelPairing(w http.ResponseWriter, r *http.Request) {
+	s.apply(w, r, &struct{}{}, func() error { s.backend.CancelPairing(); return nil })
 }
 
 func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {

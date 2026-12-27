@@ -403,6 +403,7 @@ func (t *Templates) register(reg *registry.Registry, scopes []string, tpl Templa
 		Name: tpl.Name, Version: "1.0.0", Kind: registry.KindJob,
 		Risk: tpl.Risk, Title: tpl.Title, Description: tpl.Description,
 		Schema: tpl.Schema, Output: OutputSchema(), NeedsWorkspace: tpl.NeedsWorkspace,
+		KeepsOut: tpl.Sandbox != nil,
 	}
 	if tpl.NeedsWorkspace {
 		c.Scopes = scopes

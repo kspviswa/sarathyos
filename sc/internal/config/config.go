@@ -21,11 +21,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"sarathyos/sc/internal/folders"
 )
 
 // Default values. Chosen so the daemon is safe on a fresh host: loopback only,
@@ -53,9 +56,12 @@ type Config struct {
 	Control ControlConfig `yaml:"control"`
 	// Workspaces maps a name to a folder. The gateway only ever sees the name.
 	Workspaces map[string]string `yaml:"workspaces"`
-	Services   []ServiceConfig   `yaml:"services"`
-	Paths      PathsConfig       `yaml:"paths"`
-	Logging    LoggingConfig     `yaml:"logging"`
+	// Excluded lists folders and files no tool may touch, although a workspace
+	// contains them.
+	Excluded []string        `yaml:"excluded"`
+	Services []ServiceConfig `yaml:"services"`
+	Paths    PathsConfig     `yaml:"paths"`
+	Logging  LoggingConfig   `yaml:"logging"`
 }
 
 // NodeConfig is this node's identity as presented to the gateway.
@@ -352,7 +358,7 @@ func (c *Config) resolveWorkspaces() error {
 		}
 		path = filepath.Clean(path)
 		for _, private := range []string{c.Paths.DataDir, c.Paths.Tools, filepath.Dir(c.Paths.Keyring), filepath.Dir(c.Paths.State)} {
-			if overlaps(path, private) {
+			if folders.Overlap(path, private) {
 				return fmt.Errorf("workspace %s: %s overlaps the client's own files in %s; choose a project folder",
 					name, path, private)
 			}
@@ -360,27 +366,28 @@ func (c *Config) resolveWorkspaces() error {
 		out[name] = path
 	}
 	c.Workspaces = out
-	return nil
-}
 
-func overlaps(a, b string) bool {
-	a, b = realPath(a), realPath(b)
-	return a == b || a == "/" || b == "/" ||
-		strings.HasPrefix(a, b+string(filepath.Separator)) || strings.HasPrefix(b, a+string(filepath.Separator))
-}
-
-// realPath follows symlinks as far as the path exists.
-func realPath(p string) string {
-	rest := ""
-	for probe := filepath.Clean(p); ; probe = filepath.Dir(probe) {
-		if r, err := filepath.EvalSymlinks(probe); err == nil {
-			return filepath.Join(r, rest)
+	excluded := make([]string, 0, len(c.Excluded))
+	for _, raw := range c.Excluded {
+		path, err := Expand(raw)
+		if err != nil {
+			return err
 		}
-		if probe == filepath.Dir(probe) {
-			return filepath.Clean(p)
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("excluded: %q must be an absolute path or start with ~/", raw)
 		}
-		rest = filepath.Join(filepath.Base(probe), rest)
+		path = folders.Real(path)
+		for name, ws := range out {
+			if folders.Inside(path, ws) {
+				return fmt.Errorf("excluded: %s contains the whole workspace %s; remove the workspace instead", path, name)
+			}
+		}
+		if !slices.Contains(excluded, path) {
+			excluded = append(excluded, path)
+		}
 	}
+	c.Excluded = excluded
+	return nil
 }
 
 // ControlAddr is the host:port the control surface binds.

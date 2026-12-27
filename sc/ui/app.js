@@ -18,6 +18,10 @@ const state = {
   logs: [],
   services: [],
   approvals: [],
+  folders: [],
+  unusedExclusions: [],
+  pairing: { phase: "idle" },
+  draft: {}, // what is typed but not sent
   errors: [],
   screen: "status",
 };
@@ -56,6 +60,7 @@ function pushError(message) {
 const SCREENS = [
   { id: "status", label: "Status", blurb: "daemon health, gateway link, last heartbeat" },
   { id: "approvals", label: "Approvals", blurb: "requests waiting for you" },
+  { id: "folders", label: "Folders", blurb: "what is shared, and what is kept out" },
   { id: "tools", label: "Tools", blurb: "what the gateway may use on this machine" },
   { id: "grants", label: "Grants", blurb: "tools that run without asking" },
   { id: "jobs", label: "Jobs", blurb: "commands run on this machine" },
@@ -186,13 +191,89 @@ function plain(value) {
 /** Perform one change, then show the daemon's new state. */
 async function change(path, body, btn) {
   if (btn) btn.disabled = true;
+  let done = true;
   try {
     await api(path, { method: "POST", body: JSON.stringify(body) });
+    state.errors = [];
+    renderErrorBar();
   } catch (err) {
+    done = false;
     pushError(err.message);
     if (btn) btn.disabled = false;
   }
+  drawn = ""; // a refused switch must fall back to what is really in force
   await refresh();
+  return done;
+}
+
+/* What only the Mac app can do. It catches these addresses and opens the system's
+   own picker; the answer comes back as a "picked" event (app/src/main.rs). */
+const IN_APP = window.SARATHY_APP === true;
+
+function pick(kind, purpose) {
+  window.location.href = `sarathy://pick-${kind}?for=${purpose}`;
+}
+
+window.addEventListener("picked", (event) => {
+  const { for: purpose, path } = event.detail;
+  if (purpose === "exclude") {
+    change("folders/exclude", { path });
+  } else {
+    state.draft.path = path;
+    renderMain();
+  }
+});
+
+/** A labelled text box whose content survives a redraw. */
+function field(key, label, placeholder, initial) {
+  const input = el("input", "text");
+  input.setAttribute("aria-label", label);
+  input.placeholder = `${label}: ${placeholder}`;
+  input.spellcheck = false;
+  input.autocapitalize = "off";
+  input.value = state.draft[key] ?? initial ?? "";
+  input.addEventListener("input", () => (state.draft[key] = input.value));
+  return input;
+}
+
+function submit(label) {
+  const btn = el("button", "btn btn-main", label);
+  btn.type = "submit";
+  return btn;
+}
+
+function form(onSubmit, ...parts) {
+  const f = el("form", "row");
+  f.append(...parts);
+  f.addEventListener("submit", (event) => {
+    event.preventDefault();
+    onSubmit();
+  });
+  return f;
+}
+
+/** A button that asks before it acts. */
+function askFirst(label, question, act) {
+  const first = button(`${label}…`, () => {
+    box.classList.add("asking");
+    box.replaceChildren(el("span", "say", question), button(label, act, true), button("Keep", () => {
+      box.classList.remove("asking");
+      box.replaceChildren(first);
+    }));
+  }, true);
+  const box = rowOf(first);
+  return box;
+}
+
+/** Whether a redraw would take away something the owner is in the middle of. */
+function busy() {
+  return Boolean(document.activeElement?.classList.contains("text") || document.querySelector("#content .asking"));
+}
+
+function rowOf(...parts) {
+  const row = el("div", "row");
+  row.append(...parts);
+  return row;
 }
 
 function button(label, onClick, danger) {
@@ -273,13 +354,12 @@ function renderStatus(root) {
     ["Last heartbeat", s.last_heartbeat],
     ["Last frame in", s.last_recv],
     ["Last frame out", s.last_send],
-    ["Uptime", `${s.uptime_s}s`],
+    ["Running since", state.since],
     ["Active calls", s.active_calls],
     ["Last error", s.last_error || "none"],
   ]));
-  if (!s.paired) {
-    link.body.appendChild(el("p", "hint", "Not paired with a gateway. Run 'sc pair --gateway <address>' in a terminal."));
-  }
+  if (s.paired) link.body.appendChild(unpairControl());
+  else root.appendChild(pairingCard());
   root.appendChild(link);
 
   const policy = card("Policy", "enforced here, on the node — the gateway cannot widen it");
@@ -303,6 +383,41 @@ function renderStatus(root) {
     ));
   }
   root.appendChild(svc);
+}
+
+/** Joining a gateway. The owner compares the code; nothing is trusted before that. */
+function pairingCard() {
+  const p = state.pairing;
+  const section = card("Pair with a gateway", "this machine then connects to it; nothing can connect to this machine");
+  const body = section.body;
+  if (p.phase === "waiting" || p.phase === "confirm") {
+    if (p.code) {
+      body.appendChild(el("div", "code", p.code));
+    }
+    if (p.phase === "waiting") {
+      body.appendChild(el("p", "say", p.code
+        ? "Open the gateway's dashboard and accept this machine if it shows this same code."
+        : `Contacting ${p.gateway}…`));
+      if (p.note) body.appendChild(el("p", "hint", p.note));
+      body.appendChild(rowOf(button("Cancel", (btn) => change("pairing/cancel", {}, btn))));
+    } else {
+      body.appendChild(el("p", "say", "The gateway accepted this machine. Did the dashboard show exactly this code?"));
+      const answer = (same) => (btn) => change("pairing/confirm", { code: p.code, same }, btn);
+      body.appendChild(rowOf(
+        button("Yes, the same code", answer(true)),
+        button("No, it was different", answer(false), true),
+      ));
+    }
+    return section;
+  }
+  if (p.note) body.appendChild(el("p", "say", p.note));
+  const address = field("gateway", "Gateway address", "as shown in its dashboard", p.gateway);
+  body.appendChild(form(() => change("pairing", { gateway: address.value }), address, submit("Pair")));
+  return section;
+}
+
+function unpairControl() {
+  return askFirst("Unpair", "Forget this gateway and stop what it started?", (btn) => change("unpair", {}, btn));
 }
 
 const EIGHT_HOURS = 8 * 60 * 60;
@@ -335,31 +450,109 @@ function renderApprovals(root) {
   root.appendChild(section);
 }
 
+/** Folders on this machine, by real path. The gateway only ever learns the name. */
+function renderFolders(root) {
+  const add = card("Share a folder", "tools work only inside shared folders; a new one starts with no tool on");
+  const path = field("path", "Folder", "/Users/you/project");
+  const name = field("name", "Name the gateway sees", "made from the folder's name");
+  const parts = [path];
+  if (IN_APP) parts.push(button("Choose…", () => pick("folder", "add")));
+  parts.push(name, submit("Share"));
+  add.body.appendChild(form(async () => {
+    if (await change("folders", { path: path.value, name: name.value })) state.draft = {};
+  }, ...parts));
+  root.appendChild(add);
+
+  for (const f of state.folders) {
+    const section = card(f.name, f.path);
+    const on = state.tools.filter((t) => t.on && t.workspaces.includes(f.name) && !t.blocked.includes(f.name));
+    if (f.missing) section.body.appendChild(el("p", "say", "This folder was not found, so no tool can use it."));
+    section.body.appendChild(el("p", "say", on.length
+      ? `On here: ${on.map((t) => t.name).join(", ")}`
+      : "No tool is on here. Choose some under Tools."));
+    if (f.excluded.length) {
+      section.body.appendChild(table(["Kept out", ""], f.excluded.map((x) => [
+        el("span", "cap-name", x.name), rowOf(button("Include again", (btn) => change("folders/include", { path: x.path }, btn))),
+      ])));
+      const off = state.tools.filter((t) => t.needs_workspace && !t.keeps_out).map((t) => t.name);
+      section.body.appendChild(el("p", "hint",
+        `Unavailable here, because they cannot be kept out of an excluded part: ${off.join(", ")}. ` +
+        "The Git history is kept out too, since it holds copies."));
+    }
+    const out = field(`exclude:${f.name}`, "Keep out", "a folder or file, for example .env");
+    const absolute = (p) => (/^[/~]/.test(p) ? p : `${f.path}/${p}`);
+    const excludes = [out, submit("Exclude")];
+    if (IN_APP) {
+      excludes.push(button("Choose folder…", () => pick("folder", "exclude")));
+      excludes.push(button("Choose file…", () => pick("file", "exclude")));
+    }
+    section.body.appendChild(form(async () => {
+      if (out.value && await change("folders/exclude", { path: absolute(out.value) })) delete state.draft[`exclude:${f.name}`];
+    }, ...excludes));
+    section.body.appendChild(askFirst("Stop sharing", "Stop sharing, and forget what was allowed here? The files stay.",
+      (btn) => change("folders/remove", { name: f.name }, btn)));
+    root.appendChild(section);
+  }
+  if (state.unusedExclusions.length) {
+    const section = card("Kept out if shared again", "excluded earlier, in folders that are no longer shared");
+    section.body.appendChild(table(["Path", ""], state.unusedExclusions.map((x) => [
+      el("span", "cap-name", x), rowOf(button("Forget", (btn) => change("folders/include", { path: x }, btn))),
+    ])));
+    root.appendChild(section);
+  }
+}
+
+/** One switch per shared folder. */
+function folderSwitches(t) {
+  const box = el("div", "switches");
+  for (const name of state.workspaces) {
+    const blocked = t.needs_workspace && !t.keeps_out && (state.folders.find((f) => f.name === name)?.excluded.length > 0);
+    const label = el("label", "switch");
+    const input = el("input");
+    input.type = "checkbox";
+    input.checked = t.on && t.workspaces.includes(name) && !blocked;
+    input.disabled = blocked || (Boolean(t.missing) && !input.checked);
+    input.addEventListener("change", () => {
+      const rest = (t.on ? t.workspaces : []).filter((w) => w !== name && !t.blocked.includes(w));
+      const next = input.checked ? [...rest, name] : rest;
+      input.disabled = true;
+      change("tools", next.length ? { name: t.name, on: true, workspaces: next } : { name: t.name, on: false });
+    });
+    label.append(input, blocked ? `${name} (has excluded parts)` : name);
+    box.appendChild(label);
+  }
+  if (state.workspaces.length === 0) box.textContent = "share a folder first";
+  return box;
+}
+
 function renderTools(root) {
   const section = card("Tools", "the gateway sees only tools that are on, and can run nothing else");
   const rows = state.tools.map((t) => {
     const name = el("div");
     name.appendChild(el("div", "cap-name", t.name));
     name.appendChild(el("div", "cap-desc", t.description || t.title || ""));
-    const status = t.missing ? badge(t.missing, "neutral") : badge(t.on ? "on" : "off", t.on ? "ok" : "neutral");
+    const stuck = t.on && t.needs_workspace && t.workspaces.every((w) => t.blocked.includes(w));
+    const status = t.missing || stuck
+      ? badge(t.missing || "held back", "neutral")
+      : badge(t.on ? "on" : "off", t.on ? "ok" : "neutral");
     let toggle = "";
     if (t.on) toggle = button("Turn off", (btn) => change("tools", { name: t.name, on: false }, btn));
-    else if (!t.missing) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
+    else if (!t.missing && !t.needs_workspace) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
     return [
       name,
       status,
       badge(t.risk === "ask" ? "asks you" : "runs freely", riskTone(t.risk)),
-      t.needs_workspace ? t.workspaces.join(", ") : "none needed",
+      t.needs_workspace ? folderSwitches(t) : "none needed",
       [t.software, t.software_version].filter(Boolean).join(" "),
       toggle,
     ];
   });
   section.body.appendChild(rows.length
-    ? table(["Tool", "State", "Consent", "Workspaces", "Software", ""], rows)
+    ? table(["Tool", "State", "Consent", "Allowed in", "Software", ""], rows)
     : emptyState("No tools", "The client registered nothing. See its log."));
   section.body.appendChild(el("p", "hint",
-    `Turning a tool on here opens it in every workspace (${state.workspaces.join(", ") || "none configured"}). ` +
-    "To choose one, use 'sc tools on <tool> --workspace <name>'."));
+    "A tool that needs a key gets it in a terminal, so the key never passes through this page: " +
+    `'${state.snapshot?.program || "sc"}' key set <tool>`));
   for (const message of state.toolErrors) section.body.appendChild(el("p", "hint", `Left out: ${message}`));
   root.appendChild(section);
 }
@@ -425,6 +618,9 @@ function renderMain() {
     case "approvals":
       renderApprovals(root);
       break;
+    case "folders":
+      renderFolders(root);
+      break;
     case "tools":
       renderTools(root);
       break;
@@ -448,14 +644,15 @@ function renderMain() {
 
 /** What the current screen shows, so an unchanged screen is left alone. */
 function shown() {
-  const { approvals, tools, workspaces, toolErrors, grants, jobs, logs, services, snapshot } = state;
+  const { approvals, tools, workspaces, toolErrors, grants, jobs, logs, services, snapshot, folders, unusedExclusions, pairing } = state;
   const data = {
     approvals: [approvals],
-    tools: [tools, workspaces, toolErrors],
+    folders: [folders, unusedExclusions, tools],
+    tools: [tools, workspaces, toolErrors, folders, snapshot?.program],
     grants: [grants],
     jobs: [jobs],
     logs: [logs],
-    status: [snapshot, services],
+    status: [{ ...snapshot, uptime_s: 0, checked_at: "" }, services, pairing],
   };
   return JSON.stringify([state.screen, approvals.length, data[state.screen]]);
 }
@@ -464,12 +661,23 @@ let drawn = "";
 
 async function refresh() {
   const jobs = [
-    api("status").then((d) => (state.snapshot = d)).catch((e) => pushError(e.message)),
+    api("status").then((d) => {
+      // A counter that moves on every poll would redraw the screen on every poll.
+      if (state.snapshot?.boot_id !== d.boot_id) {
+        state.since = new Date(Date.now() - d.uptime_s * 1000).toLocaleString();
+      }
+      state.snapshot = d;
+    }).catch((e) => pushError(e.message)),
     api("tools").then((d) => {
       state.tools = d.tools || [];
       state.workspaces = d.workspaces || [];
       state.toolErrors = d.errors || [];
     }).catch((e) => pushError(e.message)),
+    api("folders").then((d) => {
+      state.folders = d.folders || [];
+      state.unusedExclusions = d.unused_exclusions || [];
+    }).catch((e) => pushError(e.message)),
+    api("pairing").then((d) => (state.pairing = d)).catch((e) => pushError(e.message)),
     api("grants").then((d) => (state.grants = d.grants || [])).catch((e) => pushError(e.message)),
     api("jobs").then((d) => (state.jobs = d.jobs || [])).catch((e) => pushError(e.message)),
     api("logs?limit=200").then((d) => (state.logs = d.entries || [])).catch((e) => pushError(e.message)),
@@ -479,7 +687,7 @@ async function refresh() {
   await Promise.all(jobs);
   // Redrawing replaces every button. Doing it on each poll would swallow a click
   // that lands at that moment and drop keyboard focus.
-  if (shown() !== drawn) {
+  if (shown() !== drawn && (drawn === "" || !busy())) {
     drawn = shown();
     renderNav();
     renderMain();

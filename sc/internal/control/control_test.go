@@ -53,7 +53,18 @@ func (f *fakeBackend) AddGrant(tool, ws string, d core.Decision) error {
 }
 func (f *fakeBackend) RevokeGrant(id string) error { return f.note("revoke %s", id) }
 func (f *fakeBackend) Unpair() error               { return f.note("unpair") }
-func (f *fakeBackend) RotateKey() error            { return f.note("rotate") }
+func (f *fakeBackend) Folders() map[string]any     { return map[string]any{"folders": row()} }
+func (f *fakeBackend) AddFolder(p, n string) error { return f.note("share %s %s", p, n) }
+func (f *fakeBackend) RemoveFolder(n string) error { return f.note("unshare %s", n) }
+func (f *fakeBackend) Exclude(p string) error      { return f.note("exclude %s", p) }
+func (f *fakeBackend) Include(p string) error      { return f.note("include %s", p) }
+func (f *fakeBackend) Pairing() map[string]any     { return map[string]any{"phase": "idle"} }
+func (f *fakeBackend) StartPairing(g string) error { return f.note("pair %s", g) }
+func (f *fakeBackend) CancelPairing()              { _ = f.note("cancel") }
+func (f *fakeBackend) ConfirmPairing(code string, same bool) error {
+	return f.note("confirm %s %v", code, same)
+}
+func (f *fakeBackend) RotateKey() error { return f.note("rotate") }
 
 func newTestServer(t *testing.T, token string) (*httptest.Server, *fakeBackend) {
 	t.Helper()
@@ -169,6 +180,7 @@ func TestStatusIncludesControlAddrAndProtocol(t *testing.T) {
 }
 
 func TestChangesReachTheDaemonExactly(t *testing.T) {
+	readable := map[string]bool{"tools": true, "grants": true, "folders": true, "pairing": true}
 	for _, tc := range []struct{ path, body, want string }{
 		{"tools", `{"name":"git.log","on":true,"workspaces":["app"]}`, "tool git.log true [app]"},
 		{"tools", `{"name":"git.log","on":false}`, "tool git.log false []"},
@@ -180,6 +192,15 @@ func TestChangesReachTheDaemonExactly(t *testing.T) {
 		{"grants/revoke", `{"id":"g"}`, "revoke g"},
 		{"rotate-key", `{}`, "rotate"},
 		{"unpair", `{}`, "unpair"},
+		{"folders", `{"path":"/p","name":"app"}`, "share /p app"},
+		{"folders/remove", `{"name":"app"}`, "unshare app"},
+		{"folders/exclude", `{"path":"/p/x"}`, "exclude /p/x"},
+		{"folders/include", `{"path":"/p/x"}`, "include /p/x"},
+		{"pairing", `{"gateway":"wss://g/sc"}`, "pair wss://g/sc"},
+		{"pairing/confirm", `{"code":"C","same":true}`, "confirm C true"},
+		{"pairing/cancel", `{}`, "cancel"},
+		// A missing "same" must not count as "yes, the same code".
+		{"pairing/confirm", `{"code":"C"}`, ""},
 		// Anything unclear changes nothing. A missing "approve" is not a yes.
 		{"approvals/decide", `{"id":"a"}`, ""},
 		{"approvals/decide", `{"id":"a","approve":true,"always":true,"for_seconds":5}`, ""},
@@ -197,7 +218,7 @@ func TestChangesReachTheDaemonExactly(t *testing.T) {
 		if ok := code == http.StatusOK; ok != (tc.want != "") {
 			t.Errorf("%s %s: %d %v", tc.path, tc.body, code, body)
 		}
-		if code, _ := get(t, srv, "/api/"+tc.path, ""); code == http.StatusOK && tc.path != "tools" && tc.path != "grants" {
+		if code, _ := get(t, srv, "/api/"+tc.path, ""); code == http.StatusOK && !readable[tc.path] {
 			t.Errorf("GET %s changed something or pretended to", tc.path)
 		}
 	}

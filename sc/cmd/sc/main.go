@@ -54,6 +54,8 @@ func main() {
 		err = unpairCommand(os.Args[2:])
 	case "key":
 		err = keyCommand(os.Args[2:])
+	case "address":
+		err = addressCommand(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Printf("sc %s (envelope v%d, schema registry v%d)\n",
 			core.Version, protocol.Version, protocol.RegistryVersion)
@@ -171,12 +173,18 @@ type daemon struct {
 	toolErrors []string
 	custom     map[string]bool
 	templates  *jobs.Templates
+	cfgPath    string
+
+	// changeMu makes one folder change at a time; foldMu guards cfg.Workspaces and
+	// cfg.Excluded, the only parts of cfg that change while running.
+	changeMu sync.Mutex
+	foldMu   sync.RWMutex
 
 	mu       sync.Mutex
 	stopLink context.CancelFunc
+	pairing  pairing
 }
 
-func (d *daemon) Snapshot() map[string]any              { return d.core.Snapshot() }
 func (d *daemon) Logs(limit int) ([]audit.Entry, error) { return d.aud.Tail(limit) }
 func (d *daemon) PendingApprovals() []map[string]any    { return d.core.PendingApprovals() }
 func (d *daemon) ProtocolVersion() int                  { return protocol.Version }
@@ -184,9 +192,19 @@ func (d *daemon) ToolErrors() []string                  { return d.toolErrors }
 
 func (d *daemon) Decide(id string, dec core.Decision) error { return d.core.Decide(id, dec) }
 
+func (d *daemon) Snapshot() map[string]any {
+	snap := d.core.Snapshot()
+	// The app's copy is not on PATH, so the page needs this to name a command that works.
+	if program, err := os.Executable(); err == nil {
+		snap["program"] = program
+	}
+	return snap
+}
+
 func (d *daemon) Workspaces() []string {
-	out := make([]string, 0, len(d.cfg.Workspaces))
-	for name := range d.cfg.Workspaces {
+	workspaces, _ := d.folderConfig()
+	out := make([]string, 0, len(workspaces))
+	for name := range workspaces {
 		out = append(out, name)
 	}
 	sort.Strings(out)
@@ -198,10 +216,12 @@ func (d *daemon) Tools() []map[string]any {
 	out := make([]map[string]any, 0, len(list))
 	for _, c := range list {
 		entry, _ := d.pol.AllowlistFor(c.Name)
+		on := d.core.WorkspaceNames(entry.Scopes)
 		out = append(out, map[string]any{
 			"name": c.Name, "title": c.Title, "description": c.Description, "risk": c.Risk,
 			"missing": d.missing(c), "on": entry.Enabled,
-			"needs_workspace": c.NeedsWorkspace, "workspaces": d.core.WorkspaceNames(entry.Scopes),
+			"needs_workspace": c.NeedsWorkspace, "workspaces": on,
+			"blocked": d.blockedIn(c, on), "keeps_out": c.KeepsOut,
 			"software": c.Provider, "software_version": c.ProviderVersion, "custom": d.custom[c.Name],
 		})
 	}
@@ -239,6 +259,8 @@ func (d *daemon) toolKey(tool string) (name, value string, ok bool) {
 
 // SetTool turns a tool on in the named workspaces, or off, and tells the gateway.
 func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
+	d.changeMu.Lock()
+	defer d.changeMu.Unlock()
 	c, ok := d.reg.Get(name)
 	if !ok {
 		return fmt.Errorf("no tool named %q", name)
@@ -266,12 +288,22 @@ func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
 		}
 		// Written out even for "all of them", so a workspace added to the config
 		// later is not opened to tools turned on before it existed.
-		if c.NeedsWorkspace && len(workspaces) == 0 {
-			workspaces = d.Workspaces()
+		folderPaths, _ := d.folderConfig()
+		if c.NeedsWorkspace {
+			if len(workspaces) == 0 {
+				workspaces = d.core.UsableIn(c, d.Workspaces())
+			}
+			if blocked := d.blockedIn(c, workspaces); len(blocked) > 0 {
+				return fmt.Errorf("%s cannot be kept out of what you excluded in %s, so it stays off there",
+					name, strings.Join(blocked, ", "))
+			}
+			if len(workspaces) == 0 && len(folderPaths) > 0 {
+				return fmt.Errorf("%s cannot be kept out of excluded folders, and every shared folder has some", name)
+			}
 		}
 		paths := make([]string, 0, len(workspaces))
 		for _, w := range workspaces {
-			path, ok := d.cfg.Workspaces[w]
+			path, ok := folderPaths[w]
 			if !ok {
 				return fmt.Errorf("no workspace named %q", w)
 			}
@@ -288,11 +320,7 @@ func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
 		Action: audit.ActionCapability, Outcome: audit.OutcomeOK, Actor: "owner",
 		Capability: name, Scope: strings.Join(workspaces, ","), Detail: detail,
 	})
-	// Offline is fine: every login sends the full list.
-	if err := d.core.Announce(context.Background()); err != nil {
-		d.log.Debug("tool list not sent", "err", err)
-	}
-	return nil
+	return d.announce()
 }
 
 func (d *daemon) Grants() []map[string]any {
@@ -310,6 +338,8 @@ func (d *daemon) Grants() []map[string]any {
 }
 
 func (d *daemon) AddGrant(tool, workspace string, dec core.Decision) error {
+	d.changeMu.Lock()
+	defer d.changeMu.Unlock()
 	_, err := d.core.Grant(tool, workspace, dec)
 	return err
 }
@@ -346,6 +376,7 @@ func (d *daemon) Services() []map[string]any {
 }
 
 func (d *daemon) Unpair() error {
+	d.CancelPairing()
 	if err := d.id.Forget(); err != nil {
 		return err
 	}
@@ -378,17 +409,27 @@ func (d *daemon) dropLink() {
 func runCommand(args []string) error {
 	fs := flag.NewFlagSet("sc run", flag.ContinueOnError)
 	var f commonFlags
+	var stopWithStdin bool
+	fs.BoolVar(&stopWithStdin, "stop-with-stdin", false, "stop when standard input closes")
 	addCommon(fs, &f)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, _, err := loadConfig(f)
+	cfg, cfgPath, err := loadConfig(f)
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	d, err := newDaemon(ctx, cfg)
+	if stopWithStdin {
+		// Whoever started the client holds the other end, so it cannot be left
+		// running behind the back of a program that crashed.
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+	}
+	d, err := newDaemon(ctx, cfg, cfgPath)
 	if err != nil {
 		return err
 	}
@@ -414,9 +455,9 @@ func runCommand(args []string) error {
 	return nil
 }
 
-func newDaemon(ctx context.Context, cfg config.Config) (*daemon, error) {
+func newDaemon(ctx context.Context, cfg config.Config, cfgPath string) (*daemon, error) {
 	logger := newLogger(cfg)
-	d := &daemon{cfg: cfg, log: logger, custom: map[string]bool{}, toolErrors: []string{}}
+	d := &daemon{cfg: cfg, cfgPath: cfgPath, log: logger, custom: map[string]bool{}, toolErrors: []string{}}
 
 	scopes := make([]string, 0, len(cfg.Workspaces))
 	for _, name := range d.Workspaces() {
@@ -473,12 +514,31 @@ func newDaemon(ctx context.Context, cfg config.Config) (*daemon, error) {
 	d.core, err = core.New(core.Options{
 		Node: cfg.Node.ID, Name: cfg.Node.Name, GatewayURL: cfg.Gateway.URL,
 		Registry: reg, Policy: d.pol, Audit: d.aud, Jobs: d.jobs, Templates: templates,
-		Workspaces: cfg.Workspaces, NeutralDir: neutral, Logger: logger, Paired: d.id.Paired(),
+		Workspaces: cfg.Workspaces, Excluded: cfg.Excluded, NeutralDir: neutral, Logger: logger, Paired: d.id.Paired(),
 		HeartbeatInterval: cfg.Gateway.HeartbeatInterval.D(),
 		ControlPort:       cfg.Control.Port, ToolKey: d.toolKey,
 		Private: []string{cfg.Paths.DataDir, cfg.Paths.Keyring, cfg.Paths.State, cfg.Paths.AuditLog, cfg.Paths.Tools},
 	})
 	return d, err
+}
+
+// addressCommand prints where the local page is, for the Mac app.
+func addressCommand(args []string) error {
+	fs := flag.NewFlagSet("sc address", flag.ContinueOnError)
+	var f commonFlags
+	addCommon(fs, &f)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, path, err := loadConfig(f)
+	if err != nil {
+		return err
+	}
+	if !cfg.Control.Enabled {
+		return fmt.Errorf("the local page is turned off; set control.enabled: true in %s", path)
+	}
+	fmt.Println(cfg.ControlAddr())
+	return nil
 }
 
 func newLogger(cfg config.Config) *slog.Logger {
@@ -579,8 +639,8 @@ func (d *daemon) runLink(parent context.Context) {
 	d.stopLink = cancel
 	d.mu.Unlock()
 
-	cfg := d.cfg
-	cfg.Gateway.URL = gatewayURL(d.cfg, d.id)
+	cfg := d.config()
+	cfg.Gateway.URL = gatewayURL(cfg, d.id)
 	if err := cfg.CheckGateway(); err != nil {
 		d.core.NoteError(err)
 		d.log.Error("cannot connect", "err", err)
@@ -668,7 +728,7 @@ func (d *daemon) logStartup() {
 		"node", d.cfg.Node.ID,
 		"name", d.cfg.Node.Name,
 		"version", core.Version,
-		"gateway", gatewayURL(d.cfg, d.id),
+		"gateway", gatewayURL(d.config(), d.id),
 		"heartbeat", d.cfg.Gateway.HeartbeatInterval.D(),
 	)
 	if d.ctl != nil {
@@ -834,37 +894,18 @@ func pairCommand(args []string) error {
 	defer cancel()
 
 	fmt.Printf("node     %s\ngateway  %s\n", cfg.Node.ID, cfg.Gateway.URL)
-	shown, lastErr := "", ""
-	var key, code string
-	for {
-		err := protocol.LoginOnce(ctx, codec, cfg.Gateway.URL, cfg.Gateway.DialTimeout.D(),
-			func(ctx context.Context, io protocol.FrameIO) error {
-				k, c, err := id.Pair(ctx, io, hello(cfg, "pairing-"+protocol.RandomToken(8)), func(c string) {
-					if c != shown {
-						fmt.Printf("code     %s\n\nWaiting. Accept this node in the gateway's dashboard if it shows the same code.\n", c)
-						shown = c
-					}
-				})
-				key, code = k, c
-				return err
-			})
-		if key != "" {
-			break // accepted, whatever happened to the socket afterwards
+	shown := ""
+	key, code, err := joinGateway(ctx, id, codec, cfg, func(c string) {
+		if c != shown {
+			fmt.Printf("code     %s\n\nWaiting. Accept this node in the gateway's dashboard if it shows the same code.\n", c)
+			shown = c
 		}
-		if ctx.Err() != nil {
-			return errors.New("not accepted yet; run 'sc pair' again to keep waiting")
-		}
-		if errors.As(err, new(protocol.ErrRefused)) {
-			return err
-		}
-		if err != nil && err.Error() != lastErr {
-			lastErr = err.Error()
-			fmt.Fprintf(os.Stderr, "retrying: %v\n", err)
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(2 * time.Second):
-		}
+	}, func(err error) { fmt.Fprintf(os.Stderr, "retrying: %v\n", err) })
+	if ctx.Err() != nil && key == "" {
+		return errors.New("not accepted yet; run 'sc pair' again to keep waiting")
+	}
+	if err != nil {
+		return err
 	}
 
 	// The gateway accepting this node does not show that it is the right gateway.

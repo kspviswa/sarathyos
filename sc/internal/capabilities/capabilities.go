@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"sarathyos/sc/internal/folders"
 	"sarathyos/sc/internal/registry"
 )
 
@@ -40,7 +41,7 @@ func FilesRead(scopes []string) registry.Capability {
 		Risk:        registry.RiskAuto,
 		Title:       "Read a file",
 		Description: "Read the contents of a file inside a workspace.",
-		Scopes:      scopes, NeedsWorkspace: true,
+		Scopes:      scopes, NeedsWorkspace: true, KeepsOut: true,
 		Schema: map[string]any{
 			"properties": map[string]any{
 				"path": map[string]any{
@@ -75,7 +76,7 @@ func FilesWrite(scopes []string) registry.Capability {
 		Risk:        registry.RiskAsk,
 		Title:       "Write a file",
 		Description: "Create or overwrite a file inside a workspace. ",
-		Scopes:      scopes, NeedsWorkspace: true,
+		Scopes:      scopes, NeedsWorkspace: true, KeepsOut: true,
 		Schema: map[string]any{
 			"properties": map[string]any{
 				"path": map[string]any{
@@ -334,6 +335,9 @@ func resolveScoped(ctx registry.Context, path string) (string, error) {
 	}
 	if resolved != scope && !strings.HasPrefix(resolved, scope+string(filepath.Separator)) {
 		return "", fmt.Errorf("%w: %s is outside the workspace", registry.ErrScopeViolation, path)
+	}
+	if folders.InAny(ctx.Excluded, resolved) {
+		return "", fmt.Errorf("%w: %s is excluded by this node's owner", registry.ErrScopeViolation, path)
 	}
 	return resolved, nil
 }

@@ -372,7 +372,7 @@ func TestLastingApprovalCoversOnlyThatToolAndWorkspace(t *testing.T) {
 	h := newHarness(t)
 	for _, tool := range []string{"files.write", "t.ask"} {
 		if err := h.pol.SetAllowlist(allowlist.Entry{Capability: tool, Enabled: true,
-			Scopes: []string{h.core.opts.Workspaces["app"], h.core.opts.Workspaces["other"]}}); err != nil {
+			Scopes: []string{h.core.workspaces["app"], h.core.workspaces["other"]}}); err != nil {
 			t.Fatal(err)
 		}
 	}

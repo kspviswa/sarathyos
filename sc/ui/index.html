@@ -10,13 +10,21 @@
   <body>
     <!--
       The SC shell. Plain HTML + CSS + ES modules, embedded in the sc binary and
-      served from the local control surface on 127.0.0.1 (spec section 8.5).
-      No CDN, no bundler: this document is what a Tauri wrapper would load, with
-      no UI changes (job spec section F).
+      served from the local control surface on 127.0.0.1. No CDN, no bundler: the
+      Mac app shows this same page.
     -->
     <div id="app">
       <div id="brand">
-        <div class="brand-mark"></div>
+        <svg class="brand-mark" aria-hidden="true" viewBox="0 0 36 36">
+          <mask id="m"><rect width="36" height="36" fill="#fff"/>
+            <ellipse cx="13.2" cy="21.8" rx="2" ry="2.6" fill="#000"/><ellipse cx="22.8" cy="21.8" rx="2" ry="2.6" fill="#000"/>
+            <path d="M15.4 27.4c1.5 1.3 3.7 1.3 5.2 0" stroke="#000" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+            <path d="M14.6 7.9h6.8" stroke="#000" stroke-width="1.2"/></mask>
+          <g mask="url(#m)" fill="currentColor">
+            <ellipse cx="18" cy="21.4" rx="11.6" ry="10.9"/><circle cx="4.9" cy="22.6" r="3.5"/><circle cx="31.1" cy="22.6" r="3.5"/>
+            <path d="M13.4 12.4c.6-2.6 2-4.2 3-5h3.2c1 .8 2.4 2.4 3 5z"/><circle cx="18" cy="4.6" r="3.3"/>
+          </g>
+        </svg>
         <div class="brand-text">
           <span class="brand-name">Sarathy Client</span>
           <span class="brand-sub">local control surface</span>

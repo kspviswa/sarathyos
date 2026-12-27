@@ -77,6 +77,8 @@ type Context struct {
 	// Scope is the workspace root the call was authorised for. Path arguments are
 	// relative to it, and adapters re-verify containment (defence in depth).
 	Scope string
+	// Excluded are paths the owner keeps out of every tool's reach.
+	Excluded []string
 }
 
 // Errors an Adapter can return to produce a specific tool.result code.
@@ -110,6 +112,9 @@ type Capability struct {
 	// configured then served any file on the machine.
 	NeedsWorkspace bool     `json:"needs_workspace,omitempty"`
 	Scopes         []string `json:"scopes,omitempty"`
+	// KeepsOut says the capability can be held out of excluded folders. One that
+	// cannot is unavailable in a workspace that has any; false is the safe default.
+	KeepsOut bool `json:"-"`
 	// Provider is the software behind the capability, as detected on this node.
 	Provider        string  `json:"provider,omitempty"`
 	ProviderVersion string  `json:"provider_version,omitempty"`
@@ -342,6 +347,18 @@ func (r *Registry) Get(name string) (Capability, bool) {
 		return Capability{}, false
 	}
 	return *c, true
+}
+
+// SetScopes replaces the ceiling of every capability that works in a workspace.
+// Only the owner's folder changes call it; no gateway message leads here.
+func (r *Registry) SetScopes(scopes []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.caps {
+		if c.NeedsWorkspace {
+			c.Scopes = append([]string{}, scopes...)
+		}
+	}
 }
 
 // List returns every capability in registration order.

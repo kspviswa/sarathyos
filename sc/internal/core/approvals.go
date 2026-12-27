@@ -158,7 +158,8 @@ func (c *Core) Grant(capability, workspace string, d Decision) (allowlist.Grant,
 		return allowlist.Grant{}, fmt.Errorf("%s does not take a workspace", capability)
 	}
 	if workspace != "" {
-		path, ok := c.opts.Workspaces[workspace]
+		workspaces, _, _ := c.folders()
+		path, ok := workspaces[workspace]
 		if !ok {
 			return allowlist.Grant{}, fmt.Errorf("no workspace named %q", workspace)
 		}
@@ -244,12 +245,17 @@ func (c *Core) PendingApprovals() []map[string]any {
 
 // Halt stops everything the gateway started: running commands and waiting
 // requests. Used when the node stops trusting it, or the other way round.
-func (c *Core) Halt(reason string) {
-	c.cancelApprovals(func(*approval) bool { return true }, reason)
+func (c *Core) Halt(reason string) { c.halt(reason, func(string) bool { return true }) }
+
+// halt does the same for the workspaces that match.
+func (c *Core) halt(reason string, match func(workspace string) bool) {
+	c.cancelApprovals(func(a *approval) bool { return match(a.Workspace) }, reason)
 	c.mu.RLock()
 	handles := make([]*runningJob, 0, len(c.running))
 	for _, h := range c.running {
-		handles = append(handles, h)
+		if match(h.workspace) {
+			handles = append(handles, h)
+		}
 	}
 	c.mu.RUnlock()
 	for _, h := range handles {
