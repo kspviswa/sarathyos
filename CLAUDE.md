@@ -49,6 +49,8 @@ cd sc && gofmt -l . && go vet ./... && go test ./...
 ./e2e/run_e2e.sh     # real sc program against the mock gateway
 ```
 
+For changes under `app/`, on a Mac: `./app/build.sh` and `cd app && cargo test`.
+
 Plus a test for the new behaviour. Tests state what breaks if the code is wrong,
 not what the code does. Table tests for validation, in-process fakes for
 transports, `sc/e2e` for anything that crosses the wire.

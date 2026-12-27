@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Sarathy's own character (sarathy_logo.png, from the sarathy repository) at a laptop: the same helper, on your machine. -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f6f8f"/><stop offset="1" stop-color="#173149"/></linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".42" r=".5"><stop offset="0" stop-color="#8fe3ee" stop-opacity=".75"/><stop offset="1" stop-color="#8fe3ee" stop-opacity="0"/></radialGradient>
+    <linearGradient id="lid" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f1ec"/><stop offset="1" stop-color="#c9c4bd"/></linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#glow)"/>
+    <g transform="translate(0 -34)">
+    <image x="51.19999999999999" y="70" width="921.6" height="921.6" xlink:href="sarathy_logo.png"/>
+    <g stroke="#451a14" stroke-width="10" stroke-linejoin="round">
+      <rect x="272" y="668" width="480" height="196" rx="26" fill="url(#lid)"/>
+      <path d="M212 856h600a12 12 0 0 1 12 12c0 26-20 40-48 40H248c-28 0-48-14-48-40a12 12 0 0 1 12-12z" fill="#e2ddd6"/>
+    </g>
+    <g fill="none" stroke="#d96a29" stroke-width="17" stroke-linecap="round">
+      <path d="M455 764h114"/><circle cx="429" cy="764" r="25" fill="#d96a29"/><circle cx="595" cy="764" r="25"/>
+    </g>
+    </g>
+  </g>
+</svg>

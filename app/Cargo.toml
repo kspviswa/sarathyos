@@ -1,0 +1,19 @@
+[package]
+name = "sarathy-client"
+version = "0.2.0"
+edition = "2021"
+# Cargo picks library versions that this compiler can build.
+rust-version = "1.88"
+resolver = "3"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+
+[profile.release]
+strip = true

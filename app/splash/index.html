@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Sarathy Client</title>
+    <style>
+      body { margin: 0; height: 100vh; display: grid; place-content: center; justify-items: center; gap: 14px;
+             background: #0b0d12; color: #e6e9f0; font: 14px/1.5 system-ui, sans-serif; text-align: center; }
+      h1 { margin: 0; font-size: 18px; }
+      p { margin: 0; max-width: 56ch; color: #98a0b3; overflow-wrap: anywhere; }
+      a { padding: 8px 18px; border: 1px solid #232838; border-radius: 8px; background: #131722; color: #e6e9f0; text-decoration: none; }
+      a:focus-visible { outline: 2px solid #6ea8fe; }
+      [hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <h1 id="title">Starting…</h1>
+    <p id="reason"></p>
+    <a id="start" href="sarathy://start" hidden>Start</a>
+    <script src="./splash.js"></script>
+  </body>
+</html>

@@ -21,6 +21,8 @@ Last verified: **2026-12-26** on macOS: `go vet`, `go test ./...` and
 | Approvals | decided on the node only, checked again when given | `sc/internal/core/approvals.go` |
 | Audit | append-only JSONL, denials included | `sc/internal/audit` |
 | Local surface | `sc` commands, `scctl`, local page | `sc/internal/ctl`, `control`, `sc/ui` |
+| Folders | shared, removed and excluded while running, saved to `config.yaml` | `sc/cmd/sc/folders.go`, `sc/internal/folders`, `sc/internal/core/folders.go` |
+| Mac app | Tauri 2: window, menu bar icon, start and stop | `app/` |
 | Mock gateway | reference for the real one, used by the e2e tests | `sc/internal/mockgateway`, `sc/cmd/sc-mock-gateway` |
 
 Not in this repo: the real gateway, the dashboard's settings page for clients, and
@@ -65,23 +67,15 @@ operation, another host and a redirect are refused.
 
 ---
 
-## T4 — Tauri shell (Phase 2, macOS only)
+## T4 — Mac app. Done, with checks left
 
-**Why.** The embedded web shell proves the UI, but the spec's Phase 2 exit is a
-macOS app that manages the daemon lifecycle from the tray.
+`app/`; see `docs/MAC_APP.md`. Pairing, folders and tools were tried on a Mac against the
+mock gateway, through the same page in a browser. Still open:
 
-**Scope.**
-- Tauri v2 wrapper around `sc/ui` (assets already build-free; `apiBase` in
-  `app.js` is the only host-specific value).
-- Tray: status dot bound to daemon state, start/stop, open UI, quit.
-- App manages the daemon as a child process and surfaces its exit reason.
-- Signing and notarisation notes in `docs/`.
-
-**Acceptance.**
-- On a Mac: launch, pair, add a workspace folder from the UI, see the grant list,
-  stop and start the daemon from the tray.
-- Mark the commit `unverified on Linux` and list exactly what was and was not
-  exercised.
+- **By hand on a Mac**: the native folder and file pickers, and Start and Stop in the menu
+  bar. These need clicks that the tests cannot make.
+- **Signing and notarisation** for other Macs.
+- **Open at login.**
 
 ---
 
