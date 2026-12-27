@@ -244,7 +244,7 @@ same `call_id` follows once the owner decides or the request expires.
 | `denied` | The owner said no, or the request was withdrawn, for example because the tool was turned off |
 | `expired` | Nobody answered within 15 minutes |
 | `not_found` | No such tool, job or file |
-| `disabled` | The tool exists but is off. The owner is not asked |
+| `disabled` | The tool is off, or this machine lacks something it needs, such as a key. The owner is not asked |
 | `scope_violation` | Workspace not allowed for this tool, or a path outside it |
 | `invalid_arguments` | Input does not match the schema |
 | `busy` | Too much already running or waiting. Try later |

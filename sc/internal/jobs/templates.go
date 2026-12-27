@@ -3,6 +3,7 @@ package jobs
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -42,6 +43,13 @@ type Template struct {
 	Risk           string
 	Timeout        time.Duration
 	NeedsWorkspace bool
+	// Sandbox confines the command. A tool that sets it never runs without one.
+	Sandbox *Sandbox
+	// Stdin names the input fed to the program instead of put on its command line.
+	Stdin string
+	// Keys are the environment variables one of which the owner must supply with
+	// 'sc key set' before this tool can run.
+	Keys []string
 	// Custom marks a tool the owner defined.
 	Custom bool
 }
@@ -112,7 +120,15 @@ func (t Template) Build(workspace, scope string, args map[string]any) (Command, 
 		// Git must not climb out of the declared scope looking for a repository.
 		"GIT_CEILING_DIRECTORIES=" + filepath.Dir(scope),
 	}, t.Env...)
-	return Command{Argv: argv, Dir: workspace, Env: scrubbedEnv(env...), Timeout: t.Timeout}, nil
+	cmd := Command{Argv: argv, Dir: workspace, Env: scrubbedEnv(env...), Timeout: t.Timeout}
+	if t.Sandbox != nil {
+		box := *t.Sandbox
+		cmd.Sandbox = &box
+	}
+	if t.Stdin != "" {
+		cmd.Stdin, _ = args[t.Stdin].(string)
+	}
+	return cmd, nil
 }
 
 // fill substitutes inputs into one argument. ok is false when one is absent.
@@ -242,7 +258,9 @@ func DefaultTemplates() []Template {
 		{
 			Name: "pytest.path", Title: "Run pytest", NeedsWorkspace: true, Risk: ask, Timeout: 10 * time.Minute,
 			Description: "Run pytest on one path in a workspace. Executes the repository's own test code.",
-			Argv:        with(words("pytest", "-q", "--color=no"), Arg{Path: "path"}),
+			Sandbox:     &Sandbox{Loopback: true, Reads: []string{".pyenv/versions"}},
+			Env:         []string{"PYTHONDONTWRITEBYTECODE=1"},
+			Argv:        with(words("pytest", "-q", "--color=no", "-p", "no:cacheprovider"), Arg{Path: "path"}),
 			Schema: inputs([]any{"path"}, map[string]any{
 				"path": pathSchema("Test file or directory, relative to the workspace."),
 			}),
@@ -250,8 +268,22 @@ func DefaultTemplates() []Template {
 		{
 			Name: "go.test", Title: "Run Go tests", NeedsWorkspace: true, Risk: ask, Timeout: 15 * time.Minute,
 			Description: "Run every Go test in a workspace. Executes the repository's own code.",
+			Sandbox:     &Sandbox{Loopback: true, Reads: []string{"go/pkg/mod"}},
+			Env:         goEnv(),
 			Argv:        words("go", "test", "./..."), Schema: inputs(nil, map[string]any{}),
 		},
+		agent("claude.run", "Claude Code",
+			// Only file tools: with a shell, a prompt could run any command. Project
+			// settings are ignored because they can name programs to start.
+			words("claude", "-p", "--tools", "Read,Edit,Write,Glob,Grep", "--permission-mode", "acceptEdits",
+				"--setting-sources", "user", "--strict-mcp-config", "--no-session-persistence"),
+			[]string{".local/share/claude"}, nil, []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"}),
+		agent("opencode.run", "opencode",
+			with(words("opencode", "run", "--pure"), Arg{Literal: "--model"}, Arg{Format: "{model}"}),
+			[]string{".opencode/bin"}, []string{
+				`OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny","read":"allow","edit":"allow","glob":"allow","grep":"allow","list":"allow"},"share":"disabled","autoupdate":false}`,
+				"OPENCODE_DISABLE_PROJECT_CONFIG=1",
+			}, []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"}),
 		{
 			Name: "xcode.schemes", Title: "List Xcode schemes", NeedsWorkspace: true, Risk: ask, Timeout: 2 * time.Minute,
 			Description: "List the schemes and targets of the Xcode project in a workspace.",
@@ -303,6 +335,36 @@ func DefaultTemplates() []Template {
 	}
 }
 
+// agent is a coding agent that may read and edit files in the workspace and
+// nothing else. It cannot run commands: tests are a separate tool.
+func agent(name, title string, argv []Arg, reads, env, keys []string) Template {
+	props := map[string]any{"prompt": map[string]any{
+		"type": "string", "minLength": 1, "maxLength": 20000,
+		"description": "What to do. It can read and edit files in the workspace but cannot run commands.",
+	}}
+	required := []any{"prompt"}
+	if name == "opencode.run" {
+		props["model"] = text("^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._:/-]*$", "provider/model, matching the key stored on the node.")
+		required = append(required, "model")
+	}
+	return Template{
+		Name: name, Title: title, NeedsWorkspace: true, Risk: registry.RiskAsk, Timeout: 30 * time.Minute,
+		Description: "Have " + title + " read and edit files in a workspace. It cannot run commands.",
+		Argv:        argv, Env: env, Stdin: "prompt", Keys: keys,
+		Sandbox: &Sandbox{Reads: reads}, Schema: inputs(required, props),
+	}
+}
+
+// goEnv lets Go use modules the owner already downloaded without being able to
+// change them: they are read as a proxy and unpacked into the job's own folder.
+func goEnv() []string {
+	proxy := "https://proxy.golang.org"
+	if home, err := os.UserHomeDir(); err == nil {
+		proxy = "file://" + filepath.ToSlash(filepath.Join(home, "go/pkg/mod/cache/download")) + "," + proxy
+	}
+	return []string{"GOPROXY=" + proxy, "GOFLAGS=-modcacherw -buildvcs=false"}
+}
+
 // Templates is the node's immutable template set.
 type Templates struct{ byName map[string]Template }
 
@@ -333,6 +395,9 @@ func (t *Templates) register(reg *registry.Registry, scopes []string, tpl Templa
 	}
 	if tpl.Timeout <= 0 {
 		return errors.New("needs a timeout")
+	}
+	if tpl.Sandbox != nil && !tpl.NeedsWorkspace {
+		return errors.New("a sandboxed tool needs a workspace to be confined to")
 	}
 	c := registry.Capability{
 		Name: tpl.Name, Version: "1.0.0", Kind: registry.KindJob,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,7 +93,29 @@ func (c *Core) planJob(req jobRequest) (jobs.Command, location, error) {
 		dir, scope = c.opts.NeutralDir, c.opts.NeutralDir
 	}
 	cmd, err := tpl.Build(dir, scope, req.Arguments)
-	return cmd, loc, err
+	if err != nil {
+		return jobs.Command{}, loc, err
+	}
+	if cmd.Sandbox != nil {
+		if err := jobs.SandboxAvailable(); err != nil {
+			return jobs.Command{}, loc, fmt.Errorf("%w: %w", registry.ErrDisabled, err)
+		}
+		cmd.Sandbox.ControlPort, cmd.Sandbox.Hidden = c.opts.ControlPort, c.opts.Private
+	}
+	if len(tpl.Keys) > 0 {
+		var name, value string
+		ok := false
+		if c.opts.ToolKey != nil {
+			name, value, ok = c.opts.ToolKey(tpl.Name)
+		}
+		if !ok || !slices.Contains(tpl.Keys, name) {
+			return jobs.Command{}, loc, fmt.Errorf("%w: %s has no key on this node; its owner can add one with 'sc key set %s'",
+				registry.ErrDisabled, tpl.Name, tpl.Name)
+		}
+		cmd.Env = append(cmd.Env, name+"="+value)
+		cmd.Secrets = append(cmd.Secrets, value)
+	}
+	return cmd, loc, nil
 }
 
 // admitJob puts a recorded job to policy. approvalID is set when the owner has
@@ -115,7 +138,7 @@ func (c *Core) admitJob(req jobRequest, approvalID string) {
 		c.moveJob(req.JobID, jobs.StateInputRequired, decision.Reason, protocol.CodeNeedsApproval, nil)
 		err := c.park(&approval{
 			Job: &req, Capability: req.Capability, Workspace: req.Workspace,
-			Arguments: req.Arguments, Command: cmd.Argv,
+			Arguments: req.Arguments, Command: cmd.Argv, Stdin: cmd.Stdin,
 		}, decision.Reason)
 		if err != nil {
 			c.endJob(req.JobID, jobs.StateFailed, err.Error(), protocol.CodeBusy, nil)
@@ -155,11 +178,15 @@ func (c *Core) startJob(req jobRequest, cmd jobs.Command, decision allowlist.Dec
 
 	// Audited before the spawn and fatal if it cannot be: a process nobody can
 	// account for is the one thing this node must not start.
+	fields := map[string]any{"argv": cmd.Argv, "timeout_s": int(cmd.Timeout.Seconds()), "sandboxed": cmd.Sandbox != nil}
+	if cmd.Stdin != "" {
+		fields["stdin"] = cmd.Stdin
+	}
 	if err := c.record(audit.Entry{
 		Action: audit.ActionAllow, Outcome: audit.OutcomeOK,
 		Capability: req.Capability, Scope: req.Workspace, JobID: req.JobID,
 		Detail: "spawn: " + decision.Reason,
-		Fields: map[string]any{"argv": cmd.Argv, "timeout_s": int(cmd.Timeout.Seconds())},
+		Fields: fields,
 	}); err != nil {
 		release()
 		c.endJob(req.JobID, jobs.StateFailed, "not started: the audit log could not be written", protocol.CodeInternal, nil)

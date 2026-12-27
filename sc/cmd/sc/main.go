@@ -13,9 +13,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -50,6 +52,8 @@ func main() {
 		err = pairCommand(os.Args[2:])
 	case "unpair":
 		err = unpairCommand(os.Args[2:])
+	case "key":
+		err = keyCommand(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Printf("sc %s (envelope v%d, schema registry v%d)\n",
 			core.Version, protocol.Version, protocol.RegistryVersion)
@@ -71,9 +75,11 @@ func usage(w io.Writer) {
   sc pair    [--gateway URL] [--wait 1h]   join a gateway
   sc run                                   run the client
   sc unpair                                forget the gateway
+  sc key set <tool> [--as NAME]            store a coding agent's key on this machine
+  sc key remove <tool>
   sc version
 
-  These three also take --config, --data-dir.
+  These also take --config, --data-dir.
 
 `)
 	fmt.Fprint(w, ctl.Commands)
@@ -164,6 +170,7 @@ type daemon struct {
 	ctl        *control.Server
 	toolErrors []string
 	custom     map[string]bool
+	templates  *jobs.Templates
 
 	mu       sync.Mutex
 	stopLink context.CancelFunc
@@ -193,12 +200,41 @@ func (d *daemon) Tools() []map[string]any {
 		entry, _ := d.pol.AllowlistFor(c.Name)
 		out = append(out, map[string]any{
 			"name": c.Name, "title": c.Title, "description": c.Description, "risk": c.Risk,
-			"installed": c.State == registry.StateEnabled, "on": entry.Enabled,
+			"missing": d.missing(c), "on": entry.Enabled,
 			"needs_workspace": c.NeedsWorkspace, "workspaces": d.core.WorkspaceNames(entry.Scopes),
 			"software": c.Provider, "software_version": c.ProviderVersion, "custom": d.custom[c.Name],
 		})
 	}
 	return out
+}
+
+// missing says why a tool cannot be used on this machine, or is empty.
+func (d *daemon) missing(c registry.Capability) string {
+	if c.State != registry.StateEnabled {
+		return "not installed"
+	}
+	t, ok := d.templates.Get(c.Name)
+	if !ok {
+		return ""
+	}
+	if t.Sandbox != nil && jobs.SandboxAvailable() != nil {
+		return "needs a sandbox"
+	}
+	if len(t.Keys) > 0 {
+		if _, _, ok := d.toolKey(c.Name); !ok {
+			return "needs a key"
+		}
+	}
+	return ""
+}
+
+// toolKey reads the store again each time: 'sc key' runs beside the daemon.
+func (d *daemon) toolKey(tool string) (name, value string, ok bool) {
+	if err := d.keys.Reload(); err != nil {
+		d.log.Error("the keyring could not be read", "err", err)
+		return "", "", false
+	}
+	return strings.Cut(d.keys.GetDefault(keyring.ToolKeyPrefix+tool, ""), "=")
 }
 
 // SetTool turns a tool on in the named workspaces, or off, and tells the gateway.
@@ -216,7 +252,13 @@ func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
 			return err
 		}
 	} else {
-		if c.State != registry.StateEnabled {
+		switch d.missing(c) {
+		case "":
+		case "needs a key":
+			return fmt.Errorf("%s needs a key first: run 'sc key set %s'", name, name)
+		case "needs a sandbox":
+			return fmt.Errorf("%s runs only in a sandbox, which this machine cannot provide yet", name)
+		default:
 			return fmt.Errorf("%s needs software that was not found on this machine", name)
 		}
 		if !c.NeedsWorkspace && len(workspaces) > 0 {
@@ -394,7 +436,7 @@ func newDaemon(ctx context.Context, cfg config.Config) (*daemon, error) {
 	for _, t := range custom {
 		d.custom[t.Name] = true
 	}
-	d.reg = reg
+	d.reg, d.templates = reg, templates
 
 	var err error
 	if d.keys, err = keyring.Open(cfg.Paths.Keyring); err != nil {
@@ -433,6 +475,8 @@ func newDaemon(ctx context.Context, cfg config.Config) (*daemon, error) {
 		Registry: reg, Policy: d.pol, Audit: d.aud, Jobs: d.jobs, Templates: templates,
 		Workspaces: cfg.Workspaces, NeutralDir: neutral, Logger: logger, Paired: d.id.Paired(),
 		HeartbeatInterval: cfg.Gateway.HeartbeatInterval.D(),
+		ControlPort:       cfg.Control.Port, ToolKey: d.toolKey,
+		Private: []string{cfg.Paths.DataDir, cfg.Paths.Keyring, cfg.Paths.State, cfg.Paths.AuditLog, cfg.Paths.Tools},
 	})
 	return d, err
 }
@@ -667,6 +711,93 @@ type slogAdapter struct{ l *slog.Logger }
 func (s slogAdapter) Printf(format string, args ...any) { s.l.Info(fmt.Sprintf(format, args...)) }
 
 // ------------------------------------------------------------------- pairing
+
+// keyCommand stores or removes the credential a coding agent needs. It writes the
+// keyring directly, so the value never passes through the local page's API, and it
+// is read from standard input, so it never lands in shell history.
+func keyCommand(args []string) error {
+	usage := errors.New("usage: sc key set <tool> [--as NAME] | sc key remove <tool>")
+	if len(args) < 2 || (args[0] != "set" && args[0] != "remove") {
+		return usage
+	}
+	fs := flag.NewFlagSet("sc key", flag.ContinueOnError)
+	var f commonFlags
+	var as string
+	fs.StringVar(&as, "as", "", "the environment variable the tool reads the key from")
+	addCommon(fs, &f)
+	if err := fs.Parse(args[2:]); err != nil {
+		return err
+	}
+	tool := args[1]
+	var allowed []string
+	for _, t := range jobs.DefaultTemplates() {
+		if t.Name == tool {
+			allowed = t.Keys
+		}
+	}
+	if fs.NArg() > 0 {
+		return usage
+	}
+	if len(allowed) == 0 {
+		return fmt.Errorf("%s does not use a key", tool)
+	}
+	cfg, _, err := loadConfig(f)
+	if err != nil {
+		return err
+	}
+	keys, err := keyring.Open(cfg.Paths.Keyring)
+	if err != nil {
+		return err
+	}
+	if args[0] == "remove" {
+		if err := keys.Delete(keyring.ToolKeyPrefix + tool); err != nil {
+			return err
+		}
+		fmt.Printf("Removed the key for %s.\n", tool)
+		return nil
+	}
+	if as == "" {
+		as = allowed[0]
+	}
+	if !slices.Contains(allowed, as) {
+		return fmt.Errorf("--as must be one of %s", strings.Join(allowed, ", "))
+	}
+	value, err := readSecret(fmt.Sprintf("%s for %s: ", as, tool))
+	if err != nil {
+		return err
+	}
+	if err := keys.Set(keyring.ToolKeyPrefix+tool, as+"="+value); err != nil {
+		return err
+	}
+	fmt.Printf("Stored on this machine. Now: sc tools on %s --workspace NAME\n", tool)
+	return nil
+}
+
+// readSecret reads one line, without showing it when typed at a terminal.
+func readSecret(prompt string) (string, error) {
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		fmt.Fprint(os.Stderr, prompt)
+		echo := func(mode string) error {
+			cmd := exec.Command("stty", mode)
+			cmd.Stdin = os.Stdin
+			return cmd.Run()
+		}
+		if err := echo("-echo"); err != nil {
+			return "", fmt.Errorf("cannot hide typing here; pipe the key in instead: %w", err)
+		}
+		defer func() { _ = echo("echo"); fmt.Fprintln(os.Stderr) }()
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	line = strings.TrimSpace(line)
+	// Short values would be blanked out all over ordinary output.
+	if len(line) < 16 || strings.ContainsFunc(line, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return "", errors.New("that does not look like a key; nothing was stored")
+	}
+	return line, nil
+}
 
 // pairCommand joins a gateway (docs/PROTOCOL.md section 3.3). It runs beside the
 // daemon, which notices the result by itself.

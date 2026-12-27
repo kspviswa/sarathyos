@@ -252,8 +252,8 @@ func cmdTools(c *client, args []string, asJSON bool) error {
 		t, _ := raw.(map[string]any)
 		state := "off"
 		switch {
-		case t["installed"] != true:
-			state = "not installed"
+		case str(t["missing"]) != "":
+			state = str(t["missing"])
 		case t["on"] == true:
 			state = "on"
 		}
@@ -316,6 +316,15 @@ func cmdApprovals(c *client, asJSON bool) error {
 				}
 			}
 			fmt.Printf("    runs: %s\n", strings.Join(quoted, " "))
+			if text, _ := a["stdin"].(string); text != "" {
+				for i, line := range strings.Split(text, "\n") {
+					label := "    told: "
+					if i > 0 {
+						label = "          "
+					}
+					fmt.Println(label + printable(line))
+				}
+			}
 		} else if raw, err := json.Marshal(a["arguments"]); err == nil {
 			fmt.Printf("    with: %s\n", printable(string(raw)))
 		}

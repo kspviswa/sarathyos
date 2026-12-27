@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,7 @@ func TestMain(m *testing.M) {
 }
 
 type rig struct {
+	bin       string // programs that stand in for installed ones
 	t         *testing.T
 	g         *mockgateway.Gateway
 	dir       string // data dir
@@ -77,7 +79,7 @@ func setup(t *testing.T) *rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(g.Close)
-	r := &rig{t: t, g: g, dir: t.TempDir(), workspace: t.TempDir()}
+	r := &rig{t: t, g: g, dir: t.TempDir(), workspace: t.TempDir(), bin: t.TempDir()}
 	port := freePort(t)
 	r.control = fmt.Sprintf("127.0.0.1:%d", port)
 	r.write(filepath.Join(r.workspace, "notes.txt"), "hello from the node", 0o644)
@@ -130,7 +132,7 @@ func (r *rig) write(path, body string, mode os.FileMode) {
 func (r *rig) cmd(args ...string) *exec.Cmd {
 	c := exec.Command(binary, args...)
 	c.Env = append(os.Environ(), "SC_DATA_DIR="+r.dir, "SC_CONTROL_ADDR="+r.control,
-		"SC_CONFIG=", "SC_GATEWAY_URL=", "SC_CONTROL_TOKEN=")
+		"SC_CONFIG=", "SC_GATEWAY_URL=", "SC_CONTROL_TOKEN=", "PATH="+r.bin+":"+os.Getenv("PATH"))
 	return c
 }
 
@@ -556,5 +558,85 @@ func TestInsecureRemoteGatewayIsRefused(t *testing.T) {
 	out, err := r.try("pair", "--gateway", "ws://gateway.example:18790/sc")
 	if err == nil || !strings.Contains(out, "not encrypted") {
 		t.Fatalf("an unencrypted remote gateway was accepted: %s", out)
+	}
+}
+
+// The fake agent does its worst: it prints its key, reads the client's keyring and
+// writes outside. The owner sees the prompt first, and the key stays here.
+func TestCodingAgentRunsInTheSandboxWithTheOwnersKey(t *testing.T) {
+	t.Parallel()
+	r := setup(t)
+	outside := filepath.Join(t.TempDir(), "escaped")
+	r.write(filepath.Join(r.bin, "claude"), `#!/bin/sh
+[ "$1" = --version ] && { echo 9.9.9; exit; }
+echo "told: $(cat)"
+echo "key: $ANTHROPIC_API_KEY"
+echo "keyring: $(cat '`+filepath.Join(r.dir, "keyring.json")+`' 2>&1)"
+echo x > '`+outside+`'
+echo done > result.txt
+`, 0o755)
+	r.run()
+	if err := r.pair("y"); err != nil {
+		t.Fatal(err)
+	}
+	r.online()
+	if runtime.GOOS != "darwin" {
+		if out, err := r.try("tools", "on", "claude.run"); err == nil || !strings.Contains(out, "sandbox") {
+			t.Fatalf("offered without a sandbox: %s", out)
+		}
+		return
+	}
+	if out, err := r.try("tools", "on", "claude.run"); err == nil || !strings.Contains(out, "sc key set") {
+		t.Fatalf("turned on without a key: %s", out)
+	}
+	const key = "sk-test-0123456789abcdef"
+	set := r.cmd("key", "set", "claude.run", "--as", "ANTHROPIC_API_KEY")
+	set.Stdin = strings.NewReader(key + "\n")
+	if out, err := set.CombinedOutput(); err != nil || strings.Contains(string(out), key) {
+		t.Fatalf("key set: %v\n%s", err, out)
+	}
+	r.sc("tools", "on", "claude.run")
+	r.submit("a1", "claude.run", "app", map[string]any{"prompt": "add a file\nthen stop"})
+	id := r.pending()
+	if out := r.sc("approvals"); !strings.Contains(out, "told: add a file") || !strings.Contains(out, "then stop") {
+		t.Errorf("the owner was not shown the prompt:\n%s", out)
+	}
+	r.sc("approve", id)
+	tail, _ := r.job("a1", "completed").Output["log_tail"].(string)
+	if !strings.Contains(tail, "told: add a file\nthen stop") || !strings.Contains(tail, "key: [hidden]") {
+		t.Errorf("output = %q", tail)
+	}
+	if _, err := os.Stat(filepath.Join(r.workspace, "result.txt")); err != nil {
+		t.Error("the agent could not write in its workspace")
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Error("the agent wrote outside its workspace")
+	}
+	nodeKey := regexp.MustCompile(`"node_key": *\{\s*"value": *"([^"]+)"`)
+	ring, _ := os.ReadFile(filepath.Join(r.dir, "keyring.json"))
+	m := nodeKey.FindSubmatch(ring)
+	if m == nil {
+		t.Fatalf("no node key found to look for in %d bytes", len(ring))
+	}
+	seen := map[string]string{"sc logs": r.sc("--json", "logs"), "sc status": r.sc("--json", "status"), "sc tools": r.sc("--json", "tools")}
+	for name, path := range map[string]string{"audit log": filepath.Join(r.dir, "audit.log"), "daemon log": r.log.Name()} {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[name] = string(body)
+	}
+	for _, f := range r.g.Frames() {
+		seen["messages"] += string(f.Payload)
+	}
+	for where, text := range seen {
+		if strings.Contains(text, key) || strings.Contains(text, string(m[1])) {
+			t.Errorf("a secret from the keyring appears in %s", where)
+		}
+	}
+	r.sc("key", "remove", "claude.run")
+	r.submit("a2", "claude.run", "app", map[string]any{"prompt": "x"})
+	if s := r.job("a2", "failed"); s.Code != protocol.CodeDisabled {
+		t.Errorf("ran without a key: %+v", s)
 	}
 }

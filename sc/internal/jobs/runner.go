@@ -1,9 +1,11 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +58,13 @@ type Command struct {
 	Dir     string
 	Env     []string
 	Timeout time.Duration
+	// Stdin is fed to the program. A coding agent's prompt goes here, where it can
+	// not be mistaken for an option or show up in the process list.
+	Stdin string
+	// Sandbox confines the command. Nil runs it as an ordinary program.
+	Sandbox *Sandbox
+	// Secrets are values given to the program that must not come back in output.
+	Secrets []string
 }
 
 // Event is one piece of streamed output.
@@ -125,16 +134,29 @@ func Run(ctx context.Context, c Command, emit func(Event)) Result {
 	runCtx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, c.Argv[0], c.Argv[1:]...)
+	argv, env := c.Argv, c.Env
+	if c.Sandbox != nil {
+		b, err := confine(c)
+		if err != nil {
+			return Result{ExitCode: -1, Reason: ReasonSpawnError, Detail: err.Error(), Duration: time.Since(start)}
+		}
+		defer b.remove()
+		argv, env = b.argv, b.env
+	}
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = c.Dir
-	cmd.Env = c.Env
+	cmd.Env = env
+	if c.Stdin != "" {
+		cmd.Stdin = strings.NewReader(c.Stdin)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return killGroup(cmd.Process.Pid) }
 	cmd.WaitDelay = killGrace
 
 	out := &collector{emit: emit}
 	stdout, stderr := &stream{c: out, kind: EventStdout}, &stream{c: out, kind: EventStderr}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	hideOut, hideErr := &redactor{w: stdout, secrets: c.Secrets}, &redactor{w: stderr, secrets: c.Secrets}
+	cmd.Stdout, cmd.Stderr = hideOut, hideErr
 
 	if err := cmd.Start(); err != nil {
 		res := Result{ExitCode: -1, Reason: ReasonSpawnError, Duration: time.Since(start)}
@@ -172,6 +194,8 @@ func Run(ctx context.Context, c Command, emit func(Event)) Result {
 	_ = killGroup(cmd.Process.Pid)
 	close(stop)
 	ticking.Wait()
+	hideOut.finish()
+	hideErr.finish()
 	out.flush(true, stdout, stderr)
 
 	res := Result{
@@ -206,6 +230,44 @@ func killGroup(pgid int) error {
 		return os.ErrProcessDone
 	}
 	return err
+}
+
+// redactor replaces secret values in a program's output. It guards against a key
+// that turns up in an error message, not against a program hiding one on purpose.
+type redactor struct {
+	w       io.Writer
+	secrets []string
+	held    []byte
+}
+
+func (r *redactor) Write(p []byte) (int, error) {
+	if len(r.secrets) == 0 {
+		return r.w.Write(p)
+	}
+	r.held = append(r.held, p...)
+	for _, s := range r.secrets {
+		r.held = bytes.ReplaceAll(r.held, []byte(s), []byte("[hidden]"))
+	}
+	// Keep back anything that could be the start of a secret cut in two.
+	keep := 0
+	for _, s := range r.secrets {
+		for n := min(len(s)-1, len(r.held)); n > keep; n-- {
+			if bytes.HasSuffix(r.held, []byte(s[:n])) {
+				keep = n
+			}
+		}
+	}
+	n := len(r.held) - keep
+	_, err := r.w.Write(r.held[:n])
+	r.held = append(r.held[:0], r.held[n:]...)
+	return len(p), err
+}
+
+func (r *redactor) finish() {
+	if len(r.held) > 0 {
+		_, _ = r.w.Write(r.held)
+		r.held = nil
+	}
 }
 
 // collector merges both output streams into one ordered event sequence, one

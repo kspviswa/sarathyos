@@ -24,9 +24,8 @@ type Found struct {
 	Version string `json:"version,omitempty"`
 }
 
-// KnownSoftware is everything the node probes for at startup. Claude Code, Codex
-// and opencode are detected so the owner sees them, but no tool runs them yet:
-// that waits for a sandbox (ToDo.md, T2).
+// KnownSoftware is everything the node probes for at startup. Codex is detected but
+// has no tool: it reads files only through a shell, which this node does not offer.
 var KnownSoftware = []Software{
 	{"git", "git", []string{"--version"}},
 	{"go", "go", []string{"version"}},

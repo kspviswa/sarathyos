@@ -33,9 +33,11 @@ type approval struct {
 	Workspace  string
 	Arguments  map[string]any
 	Command    []string
-	RaisedAt   time.Time
-	ExpiresAt  time.Time
-	timer      *time.Timer
+	// Stdin is what a coding agent would be told; the owner must see it to judge.
+	Stdin     string
+	RaisedAt  time.Time
+	ExpiresAt time.Time
+	timer     *time.Timer
 }
 
 func (a *approval) callID() string {
@@ -231,7 +233,7 @@ func (c *Core) PendingApprovals() []map[string]any {
 	for _, a := range list {
 		out = append(out, map[string]any{
 			"id": a.ID, "tool": a.Capability, "workspace": a.Workspace,
-			"arguments": a.Arguments, "command": a.Command,
+			"arguments": a.Arguments, "command": a.Command, "stdin": a.Stdin,
 			"call_id": a.callID(), "job_id": a.jobID(),
 			"raised_at":  a.RaisedAt.UTC().Format(TimeLayout),
 			"expires_at": a.ExpiresAt.UTC().Format(TimeLayout),

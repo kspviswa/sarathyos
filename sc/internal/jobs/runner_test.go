@@ -338,7 +338,7 @@ func TestBuildKeepsPathsInsideTheWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cmd.Argv[len(cmd.Argv)-1]; got != "./tests; rm -rf $HOME" || len(cmd.Argv) != 4 {
+	if got := cmd.Argv[len(cmd.Argv)-1]; got != "./tests; rm -rf $HOME" || len(cmd.Argv) != 6 {
 		t.Fatalf("argv = %q: a value must stay one element", cmd.Argv)
 	}
 }

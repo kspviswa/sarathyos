@@ -16,6 +16,7 @@ Last verified: **2026-12-26** on macOS: `go vet`, `go test ./...` and
 | Protocol v2 | schemas, login vectors, spec | `protos/`, `docs/PROTOCOL.md` |
 | Login and pairing | mutual Ed25519 proof, code compared on both sides, key rotation, reconnect | `sc/internal/protocol`, `identity` |
 | Tools | fixed commands, typed input, software detection, on/off per tool and workspace, the owner's own YAML tools | `sc/internal/jobs`, `capabilities`, `registry` |
+| Sandbox | macOS only; jobs that need it are refused elsewhere | `sc/internal/jobs/sandbox*.go` |
 | Policy | off by default, workspaces, grants | `sc/internal/allowlist` |
 | Approvals | decided on the node only, checked again when given | `sc/internal/core/approvals.go` |
 | Audit | append-only JSONL, denials included | `sc/internal/audit` |
@@ -35,27 +36,17 @@ Protocol v2 replaced the first version of this. Commands are ordinary tools of k
 
 ---
 
-## T2 — Sandbox, then coding agents
+## T2 — Sandbox and coding agents. Done on macOS
 
-**Why.** The most wanted use is "let Claude Code work on this project on my Mac". The
-command would be fixed, but its input is a prompt to a model that can run commands
-itself. Without a sandbox that is a shell with extra steps. The same sandbox closes the
-gap in `docs/DESIGN.md` section 5 for tests and builds.
+`sc/internal/jobs/sandbox*.go`; see `docs/DESIGN.md` section 5. Still open:
 
-**Scope.**
-- Run a job so that it can write only its workspace and a temporary folder, and cannot
-  read `~/.sarathyos` or reach the local page. Choose the mechanism per system and
-  write down what it does not cover.
-- Refuse to run a tool that needs the sandbox when the sandbox is unavailable.
-- Then add `claude.run`, `codex.run` and `opencode.run` as jobs that always ask, using
-  each program's own restricted mode as well.
-
-**Done when.**
-- Tests show a sandboxed job failing to read the keyring, write outside the workspace,
-  and connect to the local page, and the same job succeeding inside its workspace.
-- A coding agent finishes a small task in a throwaway repo, started from the mock
-  gateway.
-- No keyring value appears in any message, log line or audit entry.
+- **Linux.** Write the rules (bubblewrap or Landlock) and make the tests in
+  `sandbox_darwin_test.go` pass there. Until then `go.test`, `pytest.path` and the
+  agents are refused on Linux.
+- **An agent with a real model.** Claude Code and opencode were run in the sandbox
+  against a fake one. Do a small task in a throwaway repo with a real key.
+- **pytest in the sandbox** has not been run: it was not installed on the test Mac.
+- **Xcode.** Find out whether builds can be confined at all.
 
 ---
 

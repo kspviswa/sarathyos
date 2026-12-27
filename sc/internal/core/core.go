@@ -71,7 +71,14 @@ type Options struct {
 	Workspaces map[string]string
 	// NeutralDir is where a command that needs no workspace runs.
 	NeutralDir string
-	Logger     *slog.Logger
+	// ControlPort and Private are what a sandboxed job must never reach: this
+	// node's local page and its own files.
+	ControlPort int
+	Private     []string
+	// ToolKey returns the credential the owner stored for a tool, as the
+	// environment variable to put it in and its value.
+	ToolKey func(tool string) (name, value string, ok bool)
+	Logger  *slog.Logger
 	// BootID identifies this daemon run, so the gateway can tell that jobs from an
 	// earlier one are gone.
 	BootID string
@@ -625,6 +632,8 @@ func codeForError(err error) string {
 		return protocol.CodeInvalidArguments
 	case errors.Is(err, registry.ErrNotFound):
 		return protocol.CodeNotFound
+	case errors.Is(err, registry.ErrDisabled):
+		return protocol.CodeDisabled
 	default:
 		return protocol.CodeInternal
 	}

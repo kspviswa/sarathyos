@@ -29,6 +29,9 @@ const (
 	SecretGatewayKey = "gateway_key"
 	SecretGatewayURL = "gateway_url"
 	SecretControlTok = "control_token"
+	// ToolKeyPrefix precedes a tool name. The value is NAME=secret, where NAME is
+	// the environment variable the tool reads it from.
+	ToolKeyPrefix = "tool_key:"
 )
 
 // ErrNotFound is returned by Get when the name is absent.

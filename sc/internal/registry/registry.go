@@ -88,6 +88,9 @@ var (
 	// engine allowed the call (e.g. a path inside a scope root but resolving
 	// through a symlink to somewhere else).
 	ErrScopeViolation = errors.New("scope violation")
+	// ErrDisabled maps to code disabled: the node cannot offer this tool as it is
+	// set up now, and asking the owner to approve would not help.
+	ErrDisabled = errors.New("disabled")
 	// ErrNotFound maps to code not_found.
 	ErrNotFound = errors.New("not found")
 )

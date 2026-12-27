@@ -315,9 +315,10 @@ function renderApprovals(root) {
     const rows = state.approvals.map((a) => {
       const what = el("div");
       what.appendChild(el("div", "cap-name", a.tool));
-      const detail = (a.command || []).length
+      let detail = (a.command || []).length
         ? a.command.map((part) => JSON.stringify(part)).join(" ")
         : JSON.stringify(a.arguments || {}, null, 2);
+      if (a.stdin) detail += "\n\nIt is told:\n" + a.stdin;
       what.appendChild(el("pre", "request", plain(detail.replace(/\n/g, "\u2028")).replace(/\u2028/g, "\n")));
       const decide = (body) => (btn) => change("approvals/decide", { id: a.id, ...body }, btn);
       return [what, a.workspace, new Date(a.expires_at).toLocaleTimeString(), buttons(
@@ -340,10 +341,10 @@ function renderTools(root) {
     const name = el("div");
     name.appendChild(el("div", "cap-name", t.name));
     name.appendChild(el("div", "cap-desc", t.description || t.title || ""));
-    const status = t.installed ? badge(t.on ? "on" : "off", t.on ? "ok" : "neutral") : badge("not installed", "neutral");
+    const status = t.missing ? badge(t.missing, "neutral") : badge(t.on ? "on" : "off", t.on ? "ok" : "neutral");
     let toggle = "";
     if (t.on) toggle = button("Turn off", (btn) => change("tools", { name: t.name, on: false }, btn));
-    else if (t.installed) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
+    else if (!t.missing) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
     return [
       name,
       status,

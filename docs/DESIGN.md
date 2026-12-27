@@ -50,6 +50,7 @@ the node. The gateway cannot add or change one.
 | `files.write` | Yes |
 | `git.status`, `git.diff`, `git.log` | Yes |
 | `pytest.path`, `go.test` | Yes |
+| `claude.run`, `opencode.run` | Yes |
 | `xcode.schemes`, `xcode.build`, `xcode.test` | Yes |
 | `docker.logs`, `service.status` | Yes |
 
@@ -92,9 +93,24 @@ workspaces:
   app: ~/ws/app
 ```
 
-**Coding agents** (Claude Code, Codex, opencode) are detected but cannot be run yet.
-The command would be fixed, but its input is a prompt to another model that can itself
-run commands. That needs an operating system sandbox first (`ToDo.md`, T2).
+**Coding agents.** `claude.run` and `opencode.run` hand a prompt to Claude Code or
+opencode, which read and edit files in one workspace. They run in the sandbox (section
+5), always ask, and show you the prompt first. They cannot run commands: that would be
+a shell with a prompt in front of it. To test what an agent did, use `go.test` or
+another test tool.
+
+Each needs its own key, stored on this machine. It does not use your existing login,
+because the sandbox hides your home folder:
+
+```bash
+sc key set claude.run
+sc tools on claude.run --workspace app
+```
+
+For Claude Code, `claude setup-token` makes a token for a subscription. For an API key,
+add `--as ANTHROPIC_API_KEY`.
+
+Codex is detected but not offered. It reads files only through a shell.
 
 ## 3. The owner decides
 
@@ -147,12 +163,35 @@ repo; the behaviour is in [`PROTOCOL.md`](PROTOCOL.md), section 10.
 If you did not say which machine and several fit, Sarathy asks you. The gateway never
 picks.
 
-## 5. What this does not protect against
+## 5. The sandbox
 
-- **Code in your own projects.** `go.test`, `pytest.path` and `xcode.*` run the
-  project's code as you. That code could reach this client's files and local page. Turn
-  them on only for projects you trust, above all if `files.write` is also on there. The
-  sandbox in T2 is meant to close this.
+Some tools run code or follow instructions nobody has checked: `go.test`,
+`pytest.path`, `claude.run` and `opencode.run`. They run confined, and **do not run at
+all where the sandbox is unavailable**. The client checks at startup that it really
+blocks something.
+
+| A sandboxed job | |
+|---|---|
+| Can write | Its workspace, and a temporary folder that is deleted afterwards |
+| Cannot read | Your home folder, other users' folders, other drives, temporary files, this client's files |
+| Cannot reach | The local page; Docker and other programs through their sockets; system services that start programs. Agents reach no local port at all |
+| Cannot change | `.git/config`, git hooks, and settings of editors and coding agents in the workspace, which would run something later outside the sandbox |
+| Can still reach | The internet and your local network |
+
+It works on macOS. Linux is not written yet, so these four tools are refused there.
+
+## 6. What this does not protect against
+
+- **What an agent writes.** It can edit any code in the workspace. Read the changes
+  before you run or commit them.
+- **What an agent sends.** It can read the whole workspace and use the internet, so
+  something hidden in a file could talk it into sending the contents, or its own key,
+  elsewhere. Do not turn it on for a folder that holds secrets. Use a key with a
+  spending limit.
+- **Tools outside the sandbox.** `xcode.*` run the project's build scripts as you,
+  because Xcode does not work inside it. Your own tools are not confined either. Turn
+  them on only for projects you trust, above all if `files.write` or an agent is on
+  there too.
 - **Someone already logged in as you** on the machine. The keys are in a file only you
   can read, not yet in the system keychain (`ToDo.md`, T5).
 - **A stolen gateway.** It can call tools that do not ask, and read what they return. It

@@ -102,8 +102,9 @@ The client, protocol version 2 and the mock gateway work, tested on macOS. Not d
 
 - The real gateway does not speak version 2 yet, so today this works only with the mock.
 - Not yet run on Linux.
-- Claude Code, Codex and opencode are detected but cannot be run until there is a
-  sandbox.
+- Claude Code and opencode can edit files in a workspace, in a sandbox, on macOS only.
+  They have been tested against a fake model, not yet a real one.
+- On Linux, tools that need the sandbox (tests and agents) are refused.
 
 ## Legacy
 
