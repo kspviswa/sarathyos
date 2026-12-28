@@ -35,7 +35,7 @@ import (
 // no scopes (nothing readable), no capabilities auto-enabled beyond what the
 // registry ships as `auto`.
 const (
-	DefaultGatewayURL     = "ws://127.0.0.1:18790/sc"
+	DefaultGatewayURL     = "ws://127.0.0.1:18790/ws/sc"
 	DefaultNodeName       = "sc-node"
 	DefaultControlHost    = "127.0.0.1"
 	DefaultControlPort    = 17871

@@ -196,7 +196,7 @@ func TestChangesReachTheDaemonExactly(t *testing.T) {
 		{"folders/remove", `{"name":"app"}`, "unshare app"},
 		{"folders/exclude", `{"path":"/p/x"}`, "exclude /p/x"},
 		{"folders/include", `{"path":"/p/x"}`, "include /p/x"},
-		{"pairing", `{"gateway":"wss://g/sc"}`, "pair wss://g/sc"},
+		{"pairing", `{"gateway":"wss://g/ws/sc"}`, "pair wss://g/ws/sc"},
 		{"pairing/confirm", `{"code":"C","same":true}`, "confirm C true"},
 		{"pairing/cancel", `{}`, "cancel"},
 		// A missing "same" must not count as "yes, the same code".

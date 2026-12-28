@@ -86,8 +86,12 @@ func Start(addr string) (*Gateway, error) {
 	return g, nil
 }
 
+// Path is where nodes connect. The real gateway answers nowhere else, so neither does
+// this one: a node that dials another path must fail here first.
+const Path = "/ws/sc"
+
 // URL is the address nodes dial.
-func (g *Gateway) URL() string { return "ws://" + g.ln.Addr().String() + "/sc" }
+func (g *Gateway) URL() string { return "ws://" + g.ln.Addr().String() + Path }
 
 // Close stops the gateway and drops every node.
 func (g *Gateway) Close() {
@@ -105,6 +109,10 @@ func (g *Gateway) notifyLocked() {
 }
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != Path {
+		http.NotFound(w, r)
+		return
+	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return

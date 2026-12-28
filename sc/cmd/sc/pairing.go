@@ -63,7 +63,7 @@ func (d *daemon) StartPairing(gateway string) error {
 	}
 	gateway = strings.TrimSpace(gateway)
 	if gateway == "" {
-		return errors.New("enter the gateway's address, for example wss://sarathy.example/sc")
+		return errors.New("enter the gateway's address, for example wss://sarathy.example/ws/sc")
 	}
 	cfg := d.config()
 	// An address in config.yaml wins at every connection, so pairing with another

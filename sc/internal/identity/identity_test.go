@@ -25,7 +25,7 @@ func paired(t *testing.T) (*Identity, *keyring.Store) {
 	t.Helper()
 	keys := keyring.NewMemory()
 	id := New("n", keys)
-	if err := id.Trust(protocol.NewNonce(), "wss://gw/sc"); err != nil {
+	if err := id.Trust(protocol.NewNonce(), "wss://gw/ws/sc"); err != nil {
 		t.Fatal(err)
 	}
 	return id, keys

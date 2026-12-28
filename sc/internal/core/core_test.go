@@ -137,7 +137,7 @@ func newHarness(t *testing.T, edit ...func(*Options)) *harness {
 		t.Fatal(err)
 	}
 	fx := &fakeTransport{t: t, codec: protocol.NewCodec(protoReg, "node-a")}
-	c.Attach(fx, "ws://127.0.0.1:1/sc")
+	c.Attach(fx, "ws://127.0.0.1:1/ws/sc")
 	return &harness{t: t, core: c, pol: pol, aud: aud, fx: fx, ws: ws}
 }
 

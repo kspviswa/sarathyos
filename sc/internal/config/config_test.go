@@ -42,7 +42,7 @@ node:
   id: home-mac
   name: home mac
 gateway:
-  url: wss://gw.example/sc
+  url: wss://gw.example/ws/sc
   heartbeat_interval: 15s
   watchdog_grace: 1m
 control:

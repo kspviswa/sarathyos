@@ -50,7 +50,7 @@ repository. Elsewhere, set `SC_PROTOS_DIR`.
 2. In a second, pair. It shows a code and waits:
 
    ```bash
-   /tmp/sc-try/sc pair --gateway ws://127.0.0.1:18790/sc
+   /tmp/sc-try/sc pair --gateway ws://127.0.0.1:18790/ws/sc
    ```
 
    Type `nodes` in the first terminal, compare the code, then type `accept <node>`.

@@ -24,7 +24,8 @@ Sarathy ──> Gateway <══ one WebSocket, opened by the node ══> Node �
   approves requests on the node. Nothing the gateway sends can do either.
 
 **Transport.** WebSocket text frames, one JSON message per frame, at a URL such as
-`wss://gateway.example/sc`. The node refuses `ws://` to another machine unless its
+`wss://gateway.example/ws/sc`. The path is `/ws/sc`: a web server in front of the
+gateway that already passes `/ws` on, for the dashboard, then needs no new rule. The node refuses `ws://` to another machine unless its
 owner sets `gateway.allow_insecure: true`, which is meant for a private network that
 already encrypts, such as Tailscale. Login proves who is at each end. TLS, or such a
 network, is what protects the messages after it.
@@ -372,7 +373,7 @@ Three tools are enough for any number of nodes:
 - Run the real client against your gateway:
 
 ```bash
-sc pair --gateway ws://127.0.0.1:18790/sc
+sc pair --gateway ws://127.0.0.1:18790/ws/sc
 sc run
 ```
 

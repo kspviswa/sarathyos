@@ -555,7 +555,7 @@ func TestRestartEndsJobsAndSignalsANewBoot(t *testing.T) {
 func TestInsecureRemoteGatewayIsRefused(t *testing.T) {
 	t.Parallel()
 	r := setup(t)
-	out, err := r.try("pair", "--gateway", "ws://gateway.example:18790/sc")
+	out, err := r.try("pair", "--gateway", "ws://gateway.example:18790/ws/sc")
 	if err == nil || !strings.Contains(out, "not encrypted") {
 		t.Fatalf("an unencrypted remote gateway was accepted: %s", out)
 	}
