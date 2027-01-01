@@ -190,3 +190,66 @@ func TestClientStopsWithTheProgramThatStartedIt(t *testing.T) {
 		}
 	})
 }
+
+// The folder screen sets a tool and the files it may see in one place, and the gateway
+// has to follow at once.
+func TestToolModesAndTreeFollowTheOwner(t *testing.T) {
+	t.Parallel()
+	r := ready(t)
+	r.write(filepath.Join(r.workspace, "a.txt"), "hello", 0o644)
+	if err := os.MkdirAll(filepath.Join(r.workspace, "src", "keys"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mode := func(tool, folder, m string) {
+		t.Helper()
+		r.must("tools/mode", map[string]any{"name": tool, "workspace": folder, "mode": m})
+	}
+	mode("files.read", "app", "ask")
+	r.call("asks", "files.read", "app", map[string]any{"path": "a.txt"})
+	r.sc("approve", r.pending())
+	r.result("asks", protocol.CodeOK)
+
+	mode("files.write", "app", "free")
+	r.call("free", "files.write", "app", map[string]any{"path": "b.txt", "content": "x"})
+	r.result("free", protocol.CodeOK)
+	mode("files.write", "app", "off")
+	r.call("off", "files.write", "app", map[string]any{"path": "b.txt", "content": "x"})
+	r.result("off", protocol.CodeDisabled)
+
+	for _, bad := range []map[string]any{
+		{"name": "files.read", "workspace": "nope", "mode": "free"},
+		{"name": "files.read", "workspace": "", "mode": "free"},
+		{"name": "files.read", "workspace": "app", "mode": "always"},
+		{"name": "sys.info", "workspace": "app", "mode": "free"},
+	} {
+		if code, _ := r.api(http.MethodPost, "tools/mode", bad); code != http.StatusBadRequest {
+			t.Errorf("%v was accepted", bad)
+		}
+	}
+
+	r.must("folders/exclude", map[string]any{"path": filepath.Join(r.workspace, "src", "keys")})
+	level := func(rel string) map[string]map[string]any {
+		t.Helper()
+		code, out := r.api(http.MethodGet, "folders/tree?folder=app&path="+rel, nil)
+		if code != http.StatusOK {
+			t.Fatalf("tree %q: %v", rel, out)
+		}
+		byName := map[string]map[string]any{}
+		for _, raw := range out["entries"].([]any) {
+			e := raw.(map[string]any)
+			byName[e["name"].(string)] = e
+		}
+		return byName
+	}
+	if top := level(""); top["src"]["part"] != true || top["src"]["out"] != false || top["a.txt"]["out"] != false {
+		t.Errorf("top level = %v", top)
+	}
+	if src := level("src"); src["keys"]["out"] != true {
+		t.Errorf("src = %v", src)
+	}
+	for _, rel := range []string{"..", "../..", "src/../../", "%2Fetc"} {
+		if code, _ := r.api(http.MethodGet, "folders/tree?folder=app&path="+rel, nil); code != http.StatusBadRequest {
+			t.Errorf("listed %q, outside the shared folder", rel)
+		}
+	}
+}

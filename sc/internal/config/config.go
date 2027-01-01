@@ -58,10 +58,13 @@ type Config struct {
 	Workspaces map[string]string `yaml:"workspaces"`
 	// Excluded lists folders and files no tool may touch, although a workspace
 	// contains them.
-	Excluded []string        `yaml:"excluded"`
-	Services []ServiceConfig `yaml:"services"`
-	Paths    PathsConfig     `yaml:"paths"`
-	Logging  LoggingConfig   `yaml:"logging"`
+	Excluded []string `yaml:"excluded"`
+	// Agents says how each coding agent signs in: "login" uses the owner's own setup
+	// on this machine, "key" a separate key from 'sc key set'.
+	Agents   map[string]string `yaml:"agents"`
+	Services []ServiceConfig   `yaml:"services"`
+	Paths    PathsConfig       `yaml:"paths"`
+	Logging  LoggingConfig     `yaml:"logging"`
 }
 
 // NodeConfig is this node's identity as presented to the gateway.
@@ -332,8 +335,19 @@ func (c *Config) Normalize() error {
 	} else if expanded, err := Expand(c.Paths.Tools); err == nil {
 		c.Paths.Tools = expanded
 	}
+	for name, how := range c.Agents {
+		if how != AgentLogin && how != AgentKey {
+			return fmt.Errorf("agents.%s: %q must be %s or %s", name, how, AgentLogin, AgentKey)
+		}
+	}
 	return c.resolveWorkspaces()
 }
+
+// How a coding agent signs in.
+const (
+	AgentLogin = "login"
+	AgentKey   = "key"
+)
 
 var (
 	nodeID        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

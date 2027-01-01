@@ -1,19 +1,17 @@
-/* Sarathy Clients — SC shell
+/* The Sarathy Client's own page (docs/DESIGN.md section 7).
  *
- * Vanilla ES modules, no bundler, no framework. Tauri-ready: the shell is a
- * static document that talks to the local daemon control surface over relative
- * URLs, so wrapping it in a webview needs no UI change (job spec section F).
+ * Plain ES modules, no bundler, no framework. It talks only to the client on this
+ * machine, over relative addresses, so the Mac app can show it unchanged.
  */
 
+import { icon } from "./icons.js";
+
 export const API_BASE = "./api";
-export const VERSION = "0.2.0";
 
 const state = {
   snapshot: null,
   tools: [],
-  workspaces: [],
   toolErrors: [],
-  grants: [],
   jobs: [],
   logs: [],
   services: [],
@@ -21,16 +19,18 @@ const state = {
   folders: [],
   unusedExclusions: [],
   pairing: { phase: "idle" },
+  tree: {}, // listed levels, by "folder:path"
+  open: {}, // opened levels, by the same key
   draft: {}, // what is typed but not sent
-  errors: [],
-  screen: "status",
+  activity: "commands",
+  error: "",
+  route: { screen: "status" },
 };
 
 /* ------------------------------------------------------------------ transport */
 
 async function api(path, options = {}) {
-  const url = `${API_BASE}/${path}`;
-  const res = await fetch(url, {
+  const res = await fetch(`${API_BASE}/${path}`, {
     ...options,
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
@@ -43,40 +43,37 @@ async function api(path, options = {}) {
       throw new Error(`${path}: response was not JSON (${res.status})`);
     }
   }
-  if (!res.ok) {
-    throw new Error((body && body.error) || `${path} failed with ${res.status}`);
-  }
+  if (!res.ok) throw new Error((body && body.error) || `${path} failed with ${res.status}`);
   return body;
 }
 
-function pushError(message) {
-  state.errors.unshift({ at: new Date().toISOString(), message });
-  state.errors = state.errors.slice(0, 20);
-  renderErrorBar();
+function showError(message) {
+  state.error = message;
+  const bar = document.getElementById("errorbar");
+  bar.hidden = !message;
+  bar.replaceChildren();
+  if (!message) return;
+  bar.append(icon("circle-alert"), el("span", "grow", message), iconButton("x", "Dismiss", () => showError("")));
 }
 
-/* --------------------------------------------------------------------- router */
-
-const SCREENS = [
-  { id: "status", label: "Status", blurb: "daemon health, gateway link, last heartbeat" },
-  { id: "approvals", label: "Approvals", blurb: "requests waiting for you" },
-  { id: "folders", label: "Folders", blurb: "what is shared, and what is kept out" },
-  { id: "tools", label: "Tools", blurb: "what the gateway may use on this machine" },
-  { id: "grants", label: "Grants", blurb: "tools that run without asking" },
-  { id: "jobs", label: "Jobs", blurb: "commands run on this machine" },
-  { id: "logs", label: "Logs", blurb: "append-only local audit log" },
-];
-
-function screenFromHash() {
-  const id = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
-  return SCREENS.some((s) => s.id === id) ? id : "status";
+/** Perform one change, then show the client's new state. */
+async function change(path, body, btn) {
+  if (btn) btn.disabled = true;
+  let done = true;
+  let problem = "";
+  try {
+    await api(path, { method: "POST", body: JSON.stringify(body) });
+  } catch (err) {
+    done = false;
+    problem = err.message;
+  }
+  drawn = ""; // a refused switch must fall back to what is really in force
+  await refresh();
+  showError(problem);
+  return done;
 }
 
-function navigate(id) {
-  window.location.hash = `#/${id}`;
-}
-
-/* --------------------------------------------------------------------- render */
+/* ------------------------------------------------------------------ elements */
 
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -85,161 +82,58 @@ const el = (tag, className, text) => {
   return node;
 };
 
-function renderErrorBar() {
-  const bar = document.getElementById("errorbar");
-  bar.innerHTML = "";
-  if (state.errors.length === 0) {
-    bar.hidden = true;
-    return;
-  }
-  bar.hidden = false;
-  const first = state.errors[0];
-  bar.appendChild(el("span", "errorbar-dot"));
-  bar.appendChild(el("span", "errorbar-text", `${first.message}`));
-  bar.appendChild(el("span", "errorbar-count", `${state.errors.length}`));
+const box = (className, ...parts) => {
+  const node = el("div", className);
+  node.append(...parts.filter(Boolean));
+  return node;
+};
+
+/** key lets keyboard focus survive a redraw. */
+function button(label, onClick, { kind = "", iconName = "", key = label } = {}) {
+  const btn = el("button", `btn ${kind}`.trim());
+  btn.type = "button";
+  btn.dataset.key = key;
+  if (iconName) btn.append(icon(iconName));
+  btn.append(label);
+  btn.addEventListener("click", () => onClick(btn));
+  return btn;
 }
 
-function renderNav() {
-  const nav = document.getElementById("nav");
-  nav.innerHTML = "";
-  for (const screen of SCREENS) {
-    const active = screen.id === state.screen;
-    const btn = el("button", `nav-item${active ? " is-active" : ""}`);
-    btn.type = "button";
-    btn.dataset.screen = screen.id;
-    const waiting = screen.id === "approvals" ? state.approvals.length : 0;
-    btn.appendChild(el("span", "nav-label", waiting ? `${screen.label} (${waiting})` : screen.label));
-    btn.appendChild(el("span", "nav-blurb", screen.blurb));
-    btn.addEventListener("click", () => navigate(screen.id));
-    nav.appendChild(btn);
-  }
+function iconButton(iconName, label, onClick, key = label) {
+  const btn = el("button", "icon-btn");
+  btn.type = "button";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.dataset.key = key;
+  btn.append(icon(iconName));
+  btn.addEventListener("click", () => onClick(btn));
+  return btn;
 }
 
-function card(title, subtitle) {
-  const section = el("section", "card");
-  const head = el("div", "card-head");
-  head.appendChild(el("h2", "card-title", title));
-  if (subtitle) head.appendChild(el("p", "card-sub", subtitle));
-  section.appendChild(head);
-  const body = el("div", "card-body");
-  section.appendChild(body);
-  section.body = body;
-  return section;
+/** A button that asks before it acts. */
+function askFirst(label, question, act, iconName) {
+  const first = button(label, () => {
+    holder.classList.add("asking");
+    holder.replaceChildren(el("span", "", question), button(label, act, { kind: "danger" }), button("Cancel", () => {
+      holder.classList.remove("asking");
+      holder.replaceChildren(first);
+      first.focus();
+    }));
+  }, { kind: "quiet", iconName });
+  const holder = box("row", first);
+  return holder;
 }
-
-function kvGrid(pairs) {
-  const grid = el("div", "kv");
-  for (const [label, value, tone] of pairs) {
-    const cell = el("div", `kv-cell${tone ? ` tone-${tone}` : ""}`);
-    cell.appendChild(el("span", "kv-key", label));
-    cell.appendChild(el("span", "kv-val", value === undefined || value === null || value === "" ? "—" : String(value)));
-    grid.appendChild(cell);
-  }
-  return grid;
-}
-
-function badge(text, tone) {
-  return el("span", `badge badge-${tone || "neutral"}`, text);
-}
-
-/**
- * Build a table. A row may be an array of cells (string or Node) or an already
- * built <tr>, so a screen that needs per-row markup (a badge, a revoke button)
- * composes it directly instead of going through cell coercion.
- */
-function table(headers, rows) {
-  const t = el("table", "table");
-  const thead = el("thead");
-  const hrow = el("tr");
-  for (const h of headers) hrow.appendChild(el("th", null, h));
-  thead.appendChild(hrow);
-  t.appendChild(thead);
-  const tbody = el("tbody");
-  for (const row of rows) {
-    if (row instanceof Node) {
-      tbody.appendChild(row);
-      continue;
-    }
-    const tr = el("tr");
-    for (const cell of row) {
-      const td = el("td");
-      if (cell instanceof Node) td.appendChild(cell);
-      else td.textContent = cell === undefined || cell === null || cell === "" ? "—" : String(cell);
-      tr.appendChild(td);
-    }
-    tbody.appendChild(tr);
-  }
-  t.appendChild(tbody);
-  return t;
-}
-
-function emptyState(title, detail) {
-  const box = el("div", "empty");
-  box.appendChild(el("div", "empty-title", title));
-  box.appendChild(el("div", "empty-detail", detail));
-  return box;
-}
-
-/**
- * What the owner is asked to approve comes from the gateway. Control characters
- * and text-direction marks could make it read as something else, so show them.
- */
-function plain(value) {
-  return String(value).replace(/[\p{Cc}\p{Cf}]/gu, "\uFFFD");
-}
-
-/** Perform one change, then show the daemon's new state. */
-async function change(path, body, btn) {
-  if (btn) btn.disabled = true;
-  let done = true;
-  try {
-    await api(path, { method: "POST", body: JSON.stringify(body) });
-    state.errors = [];
-    renderErrorBar();
-  } catch (err) {
-    done = false;
-    pushError(err.message);
-    if (btn) btn.disabled = false;
-  }
-  drawn = ""; // a refused switch must fall back to what is really in force
-  await refresh();
-  return done;
-}
-
-/* What only the Mac app can do. It catches these addresses and opens the system's
-   own picker; the answer comes back as a "picked" event (app/src/main.rs). */
-const IN_APP = window.SARATHY_APP === true;
-
-function pick(kind, purpose) {
-  window.location.href = `sarathy://pick-${kind}?for=${purpose}`;
-}
-
-window.addEventListener("picked", (event) => {
-  const { for: purpose, path } = event.detail;
-  if (purpose === "exclude") {
-    change("folders/exclude", { path });
-  } else {
-    state.draft.path = path;
-    renderMain();
-  }
-});
 
 /** A labelled text box whose content survives a redraw. */
 function field(key, label, placeholder, initial) {
   const input = el("input", "text");
   input.setAttribute("aria-label", label);
-  input.placeholder = `${label}: ${placeholder}`;
+  input.placeholder = placeholder;
   input.spellcheck = false;
   input.autocapitalize = "off";
   input.value = state.draft[key] ?? initial ?? "";
   input.addEventListener("input", () => (state.draft[key] = input.value));
   return input;
-}
-
-function submit(label) {
-  const btn = el("button", "btn btn-main", label);
-  btn.type = "submit";
-  return btn;
 }
 
 function form(onSubmit, ...parts) {
@@ -252,472 +146,719 @@ function form(onSubmit, ...parts) {
   return f;
 }
 
-/** A button that asks before it acts. */
-function askFirst(label, question, act) {
-  const first = button(`${label}…`, () => {
-    box.classList.add("asking");
-    box.replaceChildren(el("span", "say", question), button(label, act, true), button("Keep", () => {
-      box.classList.remove("asking");
-      box.replaceChildren(first);
-    }));
-  }, true);
-  const box = rowOf(first);
-  return box;
-}
-
-/** Whether a redraw would take away something the owner is in the middle of. */
-function busy() {
-  return Boolean(document.activeElement?.classList.contains("text") || document.querySelector("#content .asking"));
-}
-
-function rowOf(...parts) {
-  const row = el("div", "row");
-  row.append(...parts);
-  return row;
-}
-
-function button(label, onClick, danger) {
-  const btn = el("button", `btn${danger ? " btn-danger" : ""}`, label);
-  btn.type = "button";
-  btn.addEventListener("click", () => onClick(btn));
+function submit(label) {
+  const btn = el("button", "btn primary", label);
+  btn.type = "submit";
   return btn;
 }
 
-function buttons(...list) {
-  const box = el("div", "actions");
-  for (const b of list) box.appendChild(b);
-  return box;
+function emptyState(iconName, title, detail, action) {
+  return box("empty", icon(iconName), el("h2", "", title), el("p", "", detail), action);
 }
 
-/** Grant state as the daemon reports it; never guessed from the wire document. */
-function grantState(g) {
-  return g.state || (g.revoked ? "revoked" : "unknown");
+function pageHead(iconName, title, sub, action) {
+  const text = box("grow", el("h1", "", title));
+  if (sub) text.append(el("p", "sub", sub));
+  return box("page-head", icon(iconName, "head-icon"), text, action);
 }
 
-function grantTone(g) {
-  switch (grantState(g)) {
-    case "active":
-      return "ok";
-    case "spent":
-    case "expired":
-      return "warn";
-    default:
-      return "bad";
+/**
+ * What the owner is asked to approve comes from the gateway. Control characters
+ * and text-direction marks could make it read as something else, so show them.
+ */
+function plain(value) {
+  return String(value).replace(/[\p{Cc}\p{Cf}]/gu, "\uFFFD");
+}
+
+/* ---------------------------------------------------------------------- tools */
+
+/** How each built-in tool is shown. One the owner defined falls back to its title. */
+const LOOK = {
+  "files.read": ["Files", "file-text", "Read files"],
+  "files.write": ["Files", "file-pen", "Write files", "Can change any file here"],
+  "git.status": ["Git", "git-branch", "Status"],
+  "git.diff": ["Git", "git-compare", "Changes"],
+  "git.log": ["Git", "history", "History"],
+  "claude.run": ["Coding agents", "bot", "Claude Code", "Edits files here on its own"],
+  "opencode.run": ["Coding agents", "code-xml", "opencode", "Edits files here on its own"],
+  "pytest.path": ["Tests", "flask-conical", "Python tests", "Runs this project's code"],
+  "go.test": ["Tests", "flask-conical", "Go tests", "Runs this project's code"],
+  "xcode.schemes": ["Xcode", "list-checks", "Schemes"],
+  "xcode.build": ["Xcode", "hammer", "Build", "Runs this project's build scripts"],
+  "xcode.test": ["Xcode", "flask-conical", "Test", "Runs this project's code"],
+  "sys.info": ["This Mac", "cpu", "System info"],
+  "simulator.list": ["This Mac", "smartphone", "iOS simulators"],
+  "docker.ps": ["This Mac", "container", "Containers"],
+  "docker.logs": ["This Mac", "scroll-text", "Container logs"],
+  "service.status": ["This Mac", "server", "Services"],
+};
+
+const GROUPS = ["Files", "Git", "Coding agents", "Tests", "Xcode", "This Mac", "Your own tools"];
+
+function look(name) {
+  const t = state.tools.find((x) => x.name === name);
+  const [group, iconName, label, risk] = LOOK[name] || ["Your own tools", "wrench", t?.title || name, ""];
+  return { group, iconName, label, risk };
+}
+
+const MODES = [
+  { id: "off", label: "Off", iconName: "ban", hint: "Sarathy cannot use it" },
+  { id: "ask", label: "Ask me", iconName: "hand", hint: "You approve each use" },
+  { id: "free", label: "Run freely", iconName: "zap", hint: "Runs without asking you" },
+];
+
+const folderNamed = (name) => state.folders.find((f) => f.name === name);
+
+/** A tool that cannot be confined is held back where something is kept out. */
+const pausedIn = (t, folder) => t.needs_workspace && !t.keeps_out && folderNamed(folder)?.excluded.length > 0;
+
+function modeOf(t, folder) {
+  if (pausedIn(t, folder)) return { mode: "off" };
+  return t.modes[folder] || { mode: "off" };
+}
+
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+/** Off, ask or free, for one tool in one place. */
+function modeSwitch(t, folder, current, disabled) {
+  const group = el("div", "modes");
+  group.setAttribute("role", "radiogroup");
+  group.setAttribute("aria-label", look(t.name).label);
+  MODES.forEach((m, i) => {
+    const on = current === m.id;
+    const btn = el("button", `mode mode-${m.id}${on ? " on" : ""}`);
+    btn.type = "button";
+    btn.title = `${m.label}: ${m.hint}`;
+    btn.dataset.key = `${t.name}:${m.id}`;
+    btn.disabled = disabled;
+    btn.tabIndex = on ? 0 : -1;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(on));
+    btn.setAttribute("aria-label", m.label);
+    btn.append(icon(m.iconName));
+    const choose = (id) => change("tools/mode", { name: t.name, workspace: folder, mode: id });
+    btn.addEventListener("click", () => on || choose(m.id));
+    btn.addEventListener("keydown", (event) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+      const next = step && MODES[i + step];
+      if (!next) return;
+      event.preventDefault();
+      focusNext = `${t.name}:${next.id}`;
+      choose(next.id);
+    });
+    group.append(btn);
+  });
+  return group;
+}
+
+/** Whose login a coding agent uses. The owner decides; neither is required. */
+function signIn(t) {
+  const pick = el("select", "select");
+  pick.dataset.key = `${t.name}:sign-in`;
+  pick.setAttribute("aria-label", `How ${look(t.name).label} signs in`);
+  for (const [value, label] of [["login", "My login on this Mac"], ["key", "A separate key"]]) {
+    const option = el("option", "", label);
+    option.value = value;
+    option.selected = t.sign_in === value;
+    pick.append(option);
+  }
+  pick.addEventListener("change", () => change("agents", { name: t.name, sign_in: pick.value }, pick));
+  const line = box("tool-extra", icon("key-round"), pick);
+  if (t.sign_in === "key" && !t.has_key) {
+    // Typed in a terminal, so that the key never passes through this page.
+    line.append(el("span", "", "Add it in Terminal:"), el("code", "", `'${state.snapshot?.program || "sc"}' key set ${t.name}`));
+  }
+  return line;
+}
+
+function toolRow(t, folder) {
+  const { iconName, label, risk } = look(t.name);
+  const { mode, until } = modeOf(t, folder);
+  const paused = pausedIn(t, folder);
+  let note = "";
+  if (t.missing === "needs a key") note = "Needs its separate key";
+  else if (until) note = `Until ${clock(until)}, then asks`;
+  else if (mode === "free") note = risk;
+  else if (t.custom) note = t.description;
+  const name = box("grow", el("div", "tool-name", label));
+  if (note) name.append(el("div", `tool-note${mode === "free" && !until ? " caution" : ""}`, note));
+  const row = box(`tool is-${mode}`, icon(iconName, "tile"), name,
+    el("span", "mode-word", paused ? "Paused" : MODES.find((m) => m.id === mode).label),
+    modeSwitch(t, folder, mode, paused || (Boolean(t.missing) && mode === "off")));
+  row.title = t.description;
+  return t.sign_in ? box("tool-with-extra", row, signIn(t)) : row;
+}
+
+function toolList(folder) {
+  const here = state.tools.filter((t) => t.needs_workspace === Boolean(folder));
+  const usable = here.filter((t) => !t.missing || t.missing === "needs a key");
+  const list = el("div", "tools");
+  if (usable.some((t) => pausedIn(t, folder))) {
+    list.append(el("p", "hint", "Paused tools cannot skip what you kept out, so they wait until you share it again."));
+  }
+  for (const group of GROUPS) {
+    const rows = usable.filter((t) => look(t.name).group === group).map((t) => toolRow(t, folder));
+    if (!rows.length) continue;
+    const section = el("section", "group");
+    if (folder || group !== "This Mac") section.append(el("h3", "", group));
+    section.append(box("group-body", ...rows));
+    list.append(section);
+  }
+  const absent = here.filter((t) => !usable.includes(t));
+  if (absent.length) {
+    const line = box("absent", el("span", "", "Not available on this Mac:"));
+    for (const t of absent) {
+      const chip = box("chip", icon(look(t.name).iconName), el("span", "", look(t.name).label));
+      chip.title = t.missing;
+      line.append(chip);
+    }
+    list.append(line);
+  }
+  for (const message of state.toolErrors) list.append(el("p", "hint", `One of your own tools was left out: ${message}`));
+  return list;
+}
+
+/* ------------------------------------------------------------------ file tree */
+
+const levelKey = (folder, rel) => `${folder}:${rel}`;
+
+async function loadLevel(folder, rel) {
+  const key = levelKey(folder, rel);
+  try {
+    state.tree[key] = await api(`folders/tree?folder=${encodeURIComponent(folder)}&path=${encodeURIComponent(rel)}`);
+  } catch (err) {
+    state.tree[key] = { entries: [], more: 0, error: err.message };
   }
 }
 
-function riskTone(risk) {
-  if (risk === "auto") return "ok";
-  if (risk === "ask") return "warn";
-  return "bad";
+/** List again everything that is open, since the disk changes without telling us. */
+async function loadTree(folder) {
+  const levels = Object.keys(state.open).filter((k) => state.open[k] && k.startsWith(`${folder}:`));
+  await Promise.all([loadLevel(folder, ""), ...levels.map((k) => loadLevel(folder, k.slice(folder.length + 1)))]);
 }
 
-function stateTone(stateName) {
-  if (stateName === "enabled" || stateName === "ready") return "ok";
-  if (stateName === "registered" || stateName === "submitted" || stateName === "running") return "info";
-  if (stateName === "deprecated" || stateName === "input-required" || stateName === "draining") return "warn";
-  return "bad";
+/** Names that usually hold credentials, pointed out so they are not shared by accident. */
+const SECRET = /^(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx|keystore|mobileprovision)|(credentials?|secrets?)(\..*)?)$/i;
+
+function treeRow(folder, rel, entry, depth) {
+  const path = rel ? `${rel}/${entry.name}` : entry.name;
+  const key = levelKey(folder, path);
+  const open = Boolean(state.open[key]);
+  const secret = SECRET.test(entry.name) && !/\.(example|sample|template|pub)$/i.test(entry.name);
+  const row = el("div", `node${entry.out ? " out" : ""}${secret && !entry.out ? " secret" : ""}`);
+  row.style.paddingLeft = `${6 + depth * 18}px`;
+  row.setAttribute("role", "treeitem");
+  row.setAttribute("aria-level", String(depth + 1));
+
+  const canOpen = entry.dir && !entry.out;
+  let arrow = el("span", "arrow");
+  if (canOpen) {
+    row.setAttribute("aria-expanded", String(open));
+    arrow = iconButton("chevron-right", open ? `Close ${entry.name}` : `Open ${entry.name}`, async () => {
+      state.open[key] = !open;
+      if (!open) await loadLevel(folder, path);
+      renderMain();
+    }, `open:${key}`);
+    arrow.classList.add("arrow");
+    if (open) arrow.classList.add("is-open");
+  }
+
+  const tick = el("input");
+  tick.type = "checkbox";
+  tick.checked = !entry.out;
+  tick.indeterminate = entry.part;
+  tick.disabled = entry.auto;
+  tick.dataset.key = `tick:${key}`;
+  // The label names the file only. Whether Sarathy may see it is the tick itself.
+  const label = el("label", "node-label");
+  label.append(tick, icon(entry.dir ? (open && canOpen ? "folder-open" : "folder") : secret ? "key-round" : "file"), el("span", "node-name", entry.name));
+  if (entry.auto) label.title = "Kept out too: it holds copies of what you kept out";
+  tick.addEventListener("change", async () => {
+    tick.disabled = true;
+    // A folder with a part kept out goes out entirely. Ticking it again leaves that
+    // part out, so nothing is shared that was not ticked itself.
+    await change(entry.out ? "folders/include" : "folders/exclude", { path: entry.path });
+    await loadTree(folder);
+    renderMain();
+  });
+  row.append(arrow, label);
+  if (secret && !entry.out) row.append(el("span", "flag", "may hold secrets"));
+  if (entry.out) row.append(icon("eye-off", "node-out"));
+  return row;
 }
 
-function linkTone(stateName) {
-  if (stateName === "ready") return "ok";
-  if (stateName === "unpaired" || stateName === "disconnected") return "warn";
-  return "bad";
+function treeLevel(folder, rel, depth, into) {
+  const level = state.tree[levelKey(folder, rel)];
+  if (!level) return;
+  const note = (text) => {
+    const line = el("div", "node-more", text);
+    line.style.paddingLeft = `${30 + depth * 18}px`;
+    into.append(line);
+  };
+  if (level.error) note(level.error);
+  else if (!level.entries.length) note("Empty");
+  for (const entry of level.entries) {
+    into.append(treeRow(folder, rel, entry, depth));
+    const path = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.dir && !entry.out && state.open[levelKey(folder, path)]) treeLevel(folder, path, depth + 1, into);
+  }
+  if (level.more) note(`${level.more} more not listed`);
+}
+
+function filesPanel(f) {
+  const panel = el("section", "files");
+  panel.append(box("files-head", el("h2", "", "What it can see"),
+    el("p", "sub", "Untick anything to keep it out.")));
+  if (f.excluded.length) {
+    const chips = el("div", "chips");
+    for (const x of f.excluded) {
+      chips.append(box("chip out", icon("eye-off"), el("span", "", x.name),
+        iconButton("x", `Share ${x.name} again`, async (btn) => {
+          await change("folders/include", { path: x.path }, btn);
+          await loadTree(f.name);
+          renderMain();
+        }, `include:${x.path}`)));
+    }
+    panel.append(chips);
+  }
+  const tree = el("div", "tree");
+  tree.dataset.scroll = `tree:${f.name}`;
+  tree.setAttribute("role", "tree");
+  tree.setAttribute("aria-label", `Files in ${f.name}`);
+  treeLevel(f.name, "", 0, tree);
+  panel.append(tree);
+  return panel;
 }
 
 /* --------------------------------------------------------------------- screens */
 
+function renderFolder(root, name) {
+  const f = folderNamed(name);
+  if (!f) {
+    root.append(emptyState("folder", "This folder is not shared", "Choose another one on the left, or add it again."));
+    return;
+  }
+  root.append(pageHead("folder-open", f.name, f.path, askFirst("Stop sharing",
+    "Forget what you allowed here? Your files stay.", async (btn) => {
+      if (await change("folders/remove", { name: f.name }, btn)) navigate("status");
+    }, "x")));
+  if (f.missing) {
+    root.append(emptyState("circle-alert", "This folder was not found", "It may be on a disk that is not connected. No tool can use it."));
+    return;
+  }
+  const tools = box("tools-side", el("h2", "", "What Sarathy can do here"), toolList(name));
+  root.append(box("split", tools, filesPanel(f)));
+}
+
+function renderMac(root) {
+  root.append(pageHead("laptop", "This Mac", "Tools that do not need a folder"));
+  root.append(box("narrow", toolList("")));
+}
+
+function renderAdd(root) {
+  root.append(pageHead("folder", "Share a folder", "You choose what Sarathy can do there next. Until then, nothing is on."));
+  const path = field("path", "Folder", "/Users/you/project");
+  path.classList.add("grow");
+  root.append(box("narrow", form(() => addFolder(path.value), path, submit("Share"))));
+}
+
+async function addFolder(path) {
+  const before = state.folders.map((f) => f.name);
+  if (!(await change("folders", { path, name: "" }))) return;
+  delete state.draft.path;
+  const added = state.folders.find((f) => !before.includes(f.name));
+  if (added) navigate(`folder/${added.name}`);
+}
+
+/** What is on in one place, as the same coloured tiles its own page shows. */
+function summary(folder, iconName, title, route) {
+  const on = state.tools
+    .filter((t) => t.needs_workspace === Boolean(folder))
+    .map((t) => ({ t, mode: modeOf(t, folder).mode }))
+    .filter((x) => x.mode !== "off");
+  const tiles = el("div", "tiles");
+  for (const { t, mode } of on) {
+    const tile = icon(look(t.name).iconName, `tile is-${mode}`);
+    tile.title = `${look(t.name).label}: ${mode === "free" ? "runs freely" : "asks you"}`;
+    tiles.append(tile);
+  }
+  if (!on.length) tiles.append(el("span", "sub", "Nothing is on"));
+  const row = el("button", "place");
+  row.type = "button";
+  row.dataset.key = `place:${route}`;
+  row.append(icon(iconName), el("span", "place-name", title), tiles, icon("chevron-right", "go"));
+  row.addEventListener("click", () => navigate(route));
+  return row;
+}
+
 function renderStatus(root) {
   const s = state.snapshot;
   if (!s) {
-    root.appendChild(emptyState("Daemon unreachable", "The control surface answered but returned no status. Is the sc daemon running?"));
+    root.append(emptyState("circle-alert", "The client is not answering", "Start it again from the menu bar icon, or with 'sc run'."));
     return;
   }
+  const linked = s.connected && s.state === "ready";
+  const tone = linked ? "good" : "attention";
+  const words = linked ? "Connected"
+    : !s.paired ? "Not connected to a gateway yet"
+      : s.state === "refused" ? "The gateway refused this Mac" : "Trying to reach the gateway";
+  const mark = el("span", "end-icon brand-end");
+  const face = document.querySelector(".brand-mark").cloneNode(true);
+  // Both copies would share one mask id; the first is enough for the page.
+  face.querySelector("mask").remove();
+  mark.append(face);
+  let host = "";
+  try {
+    host = s.paired ? new URL(s.gateway_url).host : "";
+  } catch { /* shown in full under details */ }
+  root.append(box(`link ${tone}`,
+    box("link-end", icon("laptop", "end-icon"), el("strong", "", s.name || s.node)),
+    box("link-line", icon(linked ? "check" : s.paired ? "link-2-off" : "link-2"), el("span", "", words)),
+    box("link-end", mark, el("strong", "", host || "Sarathy")),
+  ));
+  if (s.paired && !linked && s.last_error) root.append(el("p", "say", s.last_error));
+  if (!s.paired) root.append(pairing());
 
-  const hero = el("div", `hero hero-${linkTone(s.state)}`);
-  const heroLeft = el("div", "hero-left");
-  heroLeft.appendChild(el("div", "hero-node", s.name || s.node));
-  heroLeft.appendChild(el("div", "hero-state", `${s.state} · ${s.platform}`));
-  hero.appendChild(heroLeft);
-  const heroRight = el("div", "hero-right");
-  heroRight.appendChild(badge(s.connected ? "linked" : "link down", linkTone(s.state)));
-  heroRight.appendChild(badge(s.paired ? "paired" : "unpaired", s.paired ? "ok" : "warn"));
-  hero.appendChild(heroRight);
-  root.appendChild(hero);
-
-  const link = card("Gateway link", "the node dials out; there is no inbound path to this machine");
-  link.body.appendChild(kvGrid([
-    ["Gateway URL", s.gateway_url],
-    ["Protocol", `v${s.protocol_version}`],
-    ["Node id", s.node],
-    ["Tools on", s.tools_on],
-    ["Last heartbeat", s.last_heartbeat],
-    ["Last frame in", s.last_recv],
-    ["Last frame out", s.last_send],
-    ["Running since", state.since],
-    ["Active calls", s.active_calls],
-    ["Last error", s.last_error || "none"],
-  ]));
-  if (s.paired) link.body.appendChild(unpairControl());
-  else root.appendChild(pairingCard());
-  root.appendChild(link);
-
-  const policy = card("Policy", "enforced here, on the node — the gateway cannot widen it");
-  const pol = s.policy || {};
-  policy.body.appendChild(kvGrid([
-    ["Tools turned on", pol.allowlist],
-    ["Grants total", pol.grants],
-    ["Grants active", pol.grants_active],
-    ["Grants revoked", pol.grants_revoked],
-    ["Grants expired", pol.grants_expired],
-  ]));
-  root.appendChild(policy);
-
-  const svc = card("Node-local services", "declared in config.yaml; shown here only, not offered to the gateway");
-  if (state.services.length === 0) {
-    svc.body.appendChild(emptyState("No services declared", "Add services: to config.yaml, then restart the daemon."));
-  } else {
-    svc.body.appendChild(table(
-      ["Service", "Type", "Port"],
-      state.services.map((d) => [d.name, d.type, d.port]),
-    ));
+  if (state.approvals.length) {
+    const go = button(`${state.approvals.length === 1 ? "A request is" : `${state.approvals.length} requests are`} waiting for you`,
+      () => navigate("approvals"), { kind: "waiting", iconName: "bell" });
+    root.append(go);
   }
-  root.appendChild(svc);
+
+  const places = el("section", "places");
+  places.append(el("h2", "", "What Sarathy can do"));
+  for (const f of state.folders) places.append(summary(f.name, "folder", f.name, `folder/${f.name}`));
+  places.append(summary("", "laptop", "This Mac", "mac"));
+  if (!state.folders.length) {
+    places.append(box("row", button("Share a folder", startAdding, { kind: "primary", iconName: "plus" })));
+  }
+  root.append(places);
+
+  const more = el("details", "details");
+  more.open = Boolean(state.draft.details);
+  more.addEventListener("toggle", () => (state.draft.details = more.open));
+  more.append(el("summary", "", "Connection details"));
+  const facts = el("dl");
+  const fact = (label, value) => value && facts.append(el("dt", "", label), el("dd", "", String(value)));
+  fact("Gateway", s.gateway_url);
+  fact("Name on the gateway", s.node);
+  fact("Last message in", s.last_recv && new Date(s.last_recv).toLocaleTimeString());
+  fact("Last message out", s.last_send && new Date(s.last_send).toLocaleTimeString());
+  fact("Running since", state.since);
+  fact("Last problem", s.last_error);
+  for (const d of state.services) fact(`Service ${d.name}`, `${d.type}, port ${d.port}`);
+  more.append(facts);
+  if (state.unusedExclusions.length) {
+    more.append(el("p", "sub", "Stays out if its folder is shared again:"));
+    const chips = el("div", "chips");
+    for (const x of state.unusedExclusions) {
+      chips.append(box("chip", icon("eye-off"), el("span", "", x), iconButton("x", `Forget ${x}`, (btn) => change("folders/include", { path: x }, btn))));
+    }
+    more.append(chips);
+  }
+  if (s.paired) more.append(askFirst("Unpair", "Forget this gateway and stop what it started?", (btn) => change("unpair", {}, btn), "link-2-off"));
+  root.append(more);
 }
 
 /** Joining a gateway. The owner compares the code; nothing is trusted before that. */
-function pairingCard() {
+function pairing() {
   const p = state.pairing;
-  const section = card("Pair with a gateway", "this machine then connects to it; nothing can connect to this machine");
-  const body = section.body;
+  const section = el("section", "pair");
   if (p.phase === "waiting" || p.phase === "confirm") {
-    if (p.code) {
-      body.appendChild(el("div", "code", p.code));
-    }
+    if (p.code) section.append(el("div", "code", p.code));
     if (p.phase === "waiting") {
-      body.appendChild(el("p", "say", p.code
-        ? "Open the gateway's dashboard and accept this machine if it shows this same code."
+      section.append(el("p", "", p.code
+        ? "Open Sarathy's settings and accept this Mac if it shows this same code."
         : `Contacting ${p.gateway}…`));
-      if (p.note) body.appendChild(el("p", "hint", p.note));
-      body.appendChild(rowOf(button("Cancel", (btn) => change("pairing/cancel", {}, btn))));
+      if (p.note) section.append(el("p", "sub", p.note));
+      section.append(box("row", button("Cancel", (btn) => change("pairing/cancel", {}, btn))));
     } else {
-      body.appendChild(el("p", "say", "The gateway accepted this machine. Did the dashboard show exactly this code?"));
+      section.append(el("p", "", "The gateway accepted this Mac. Did it show exactly this code?"));
       const answer = (same) => (btn) => change("pairing/confirm", { code: p.code, same }, btn);
-      body.appendChild(rowOf(
-        button("Yes, the same code", answer(true)),
-        button("No, it was different", answer(false), true),
-      ));
+      section.append(box("row",
+        button("Yes, the same code", answer(true), { kind: "primary", iconName: "check" }),
+        button("No, it was different", answer(false), { kind: "danger" })));
     }
     return section;
   }
-  if (p.note) body.appendChild(el("p", "say", p.note));
-  const address = field("gateway", "Gateway address", "as shown in its dashboard", p.gateway);
-  body.appendChild(form(() => change("pairing", { gateway: address.value }), address, submit("Pair")));
+  section.append(el("h2", "", "Connect to Sarathy"));
+  if (p.note) section.append(el("p", "say", p.note));
+  const address = field("gateway", "Gateway address", "Address from Sarathy's settings", p.gateway);
+  address.classList.add("grow");
+  section.append(form(() => change("pairing", { gateway: address.value }), address, submit("Pair")));
   return section;
-}
-
-function unpairControl() {
-  return askFirst("Unpair", "Forget this gateway and stop what it started?", (btn) => change("unpair", {}, btn));
 }
 
 const EIGHT_HOURS = 8 * 60 * 60;
 
 function renderApprovals(root) {
-  const section = card("Waiting for you", "nothing here runs until you decide; the gateway cannot answer for you");
-  if (state.approvals.length === 0) {
-    section.body.appendChild(emptyState("Nothing is waiting", "Requests that need your consent appear here."));
-  } else {
-    const rows = state.approvals.map((a) => {
-      const what = el("div");
-      what.appendChild(el("div", "cap-name", a.tool));
-      let detail = (a.command || []).length
-        ? a.command.map((part) => JSON.stringify(part)).join(" ")
-        : JSON.stringify(a.arguments || {}, null, 2);
-      if (a.stdin) detail += "\n\nIt is told:\n" + a.stdin;
-      what.appendChild(el("pre", "request", plain(detail.replace(/\n/g, "\u2028")).replace(/\u2028/g, "\n")));
-      const decide = (body) => (btn) => change("approvals/decide", { id: a.id, ...body }, btn);
-      return [what, a.workspace, new Date(a.expires_at).toLocaleTimeString(), buttons(
-        button("Approve once", decide({ approve: true })),
-        button("Approve for 8 hours", decide({ approve: true, for_seconds: EIGHT_HOURS })),
-        button("Always approve", decide({ approve: true, always: true })),
-        button("Deny", decide({ approve: false }), true),
-      )];
+  root.append(pageHead("bell", "Waiting for you", "Nothing here runs until you decide. Sarathy cannot answer for you."));
+  if (!state.approvals.length) {
+    root.append(emptyState("check", "Nothing is waiting", "Requests from tools set to \u201cAsk me\u201d appear here."));
+    return;
+  }
+  for (const a of state.approvals) {
+    const { iconName, label, group } = look(a.tool);
+    const card = el("article", "request");
+    card.append(box("request-head", icon(iconName, "tile is-ask"),
+      box("grow", el("h2", "", `${group === "This Mac" ? "" : `${group}: `}${label}`),
+        el("p", "sub", a.workspace ? `in ${a.workspace}` : "on this Mac")),
+      box("expires", icon("clock"), el("span", "", `until ${clock(a.expires_at)}`))));
+    const what = (a.command || []).length
+      ? a.command.map((part) => JSON.stringify(part)).join(" ")
+      : JSON.stringify(a.arguments || {}, null, 2);
+    const lines = (text) => plain(text.replace(/\n/g, "\u2028")).replace(/\u2028/g, "\n");
+    if (a.stdin) {
+      card.append(el("blockquote", "", lines(a.stdin)));
+      const exact = el("details", "details");
+      exact.append(el("summary", "", "Exact command"), el("pre", "", lines(what)));
+      card.append(exact);
+    } else {
+      card.append(el("pre", "", lines(what)));
+    }
+    const decide = (body) => (btn) => change("approvals/decide", { id: a.id, ...body }, btn);
+    const later = a.workspace ? `any ${label} request in ${a.workspace}` : `any ${label} request`;
+    const hours = button("8 hours", decide({ approve: true, for_seconds: EIGHT_HOURS }), { iconName: "clock", key: `${a.id}:8h` });
+    hours.title = `Approve, and allow ${later} for 8 hours`;
+    const always = button("Always", decide({ approve: true, always: true }), { iconName: "zap", key: `${a.id}:always` });
+    always.title = `Approve, and let ${later} run freely from now on`;
+    card.append(box("row",
+      button("Approve", decide({ approve: true }), { kind: "primary", iconName: "check", key: `${a.id}:once` }),
+      button("Deny", decide({ approve: false }), { kind: "danger", iconName: "x", key: `${a.id}:deny` }),
+      el("span", "push sub", "Also allow later ones:"), hours, always));
+    root.append(card);
+  }
+}
+
+const JOB_LOOK = {
+  completed: ["check", "good", "Done"],
+  failed: ["x", "bad", "Failed"],
+  canceled: ["ban", "", "Canceled"],
+  running: ["zap", "busy", "Running"],
+  "input-required": ["hand", "attention", "Waiting for you"],
+};
+
+const LOG_LOOK = {
+  allow: ["check", "Ran"],
+  deny: ["ban", "Refused"],
+  needs_approval: ["hand", "Asked you about"],
+  "grant.create": ["zap", "You allowed"],
+  "grant.revoke": ["hand", "You stopped allowing"],
+  "job.event": ["terminal", "Command"],
+  connection: ["link-2", "Connection"],
+  "pair.request": ["link-2", "Pairing"],
+  "pair.result": ["link-2", "Pairing"],
+  "folder.change": ["folder", "You changed sharing"],
+  "capability.call": ["shield-check", "You set"],
+};
+
+function renderActivity(root) {
+  const tabs = el("div", "modes tabs");
+  for (const [id, label] of [["commands", "Commands"], ["everything", "Everything"]]) {
+    const tab = el("button", `mode${state.activity === id ? " on" : ""}`, label);
+    tab.type = "button";
+    tab.dataset.key = `tab:${id}`;
+    tab.setAttribute("aria-pressed", String(state.activity === id));
+    tab.addEventListener("click", () => {
+      state.activity = id;
+      renderMain();
     });
-    section.body.appendChild(table(["Request", "Workspace", "Expires", ""], rows));
-    section.body.appendChild(el("p", "hint",
-      "\"Approve for 8 hours\" and \"Always approve\" also allow later requests for the same tool and workspace, whatever their input."));
+    tabs.append(tab);
   }
-  root.appendChild(section);
-}
-
-/** Folders on this machine, by real path. The gateway only ever learns the name. */
-function renderFolders(root) {
-  const add = card("Share a folder", "tools work only inside shared folders; a new one starts with no tool on");
-  const path = field("path", "Folder", "/Users/you/project");
-  const name = field("name", "Name the gateway sees", "made from the folder's name");
-  const parts = [path];
-  if (IN_APP) parts.push(button("Choose…", () => pick("folder", "add")));
-  parts.push(name, submit("Share"));
-  add.body.appendChild(form(async () => {
-    if (await change("folders", { path: path.value, name: name.value })) state.draft = {};
-  }, ...parts));
-  root.appendChild(add);
-
-  for (const f of state.folders) {
-    const section = card(f.name, f.path);
-    const on = state.tools.filter((t) => t.on && t.workspaces.includes(f.name) && !t.blocked.includes(f.name));
-    if (f.missing) section.body.appendChild(el("p", "say", "This folder was not found, so no tool can use it."));
-    section.body.appendChild(el("p", "say", on.length
-      ? `On here: ${on.map((t) => t.name).join(", ")}`
-      : "No tool is on here. Choose some under Tools."));
-    if (f.excluded.length) {
-      section.body.appendChild(table(["Kept out", ""], f.excluded.map((x) => [
-        el("span", "cap-name", x.name), rowOf(button("Include again", (btn) => change("folders/include", { path: x.path }, btn))),
-      ])));
-      const off = state.tools.filter((t) => t.needs_workspace && !t.keeps_out).map((t) => t.name);
-      section.body.appendChild(el("p", "hint",
-        `Unavailable here, because they cannot be kept out of an excluded part: ${off.join(", ")}. ` +
-        "The Git history is kept out too, since it holds copies."));
+  root.append(pageHead("activity", "Activity", "", tabs));
+  const list = el("div", "events");
+  if (state.activity === "commands") {
+    if (!state.jobs.length) {
+      root.append(emptyState("terminal", "Nothing has run yet", "Commands Sarathy starts on this Mac appear here with their output."));
+      return;
     }
-    const out = field(`exclude:${f.name}`, "Keep out", "a folder or file, for example .env");
-    const absolute = (p) => (/^[/~]/.test(p) ? p : `${f.path}/${p}`);
-    const excludes = [out, submit("Exclude")];
-    if (IN_APP) {
-      excludes.push(button("Choose folder…", () => pick("folder", "exclude")));
-      excludes.push(button("Choose file…", () => pick("file", "exclude")));
+    for (const j of state.jobs) {
+      const [iconName, tone, words] = JOB_LOOK[j.state] || ["clock", "", j.state];
+      const line = el("details", `event ${tone}`);
+      line.open = Boolean(state.draft[`job:${j.id}`]);
+      line.addEventListener("toggle", () => (state.draft[`job:${j.id}`] = line.open));
+      const head = el("summary");
+      head.append(icon(look(j.tool).iconName, "tile"),
+        box("grow", el("div", "tool-name", `${look(j.tool).group}: ${look(j.tool).label}`), el("div", "tool-note", j.workspace || "This Mac")),
+        box("event-state", icon(iconName), el("span", "", words)),
+        el("time", "", clock(j.created_at)));
+      line.append(head, el("pre", "", plain((j.output?.log_tail || j.message || "No output").replace(/\n/g, "\u2028")).replace(/\u2028/g, "\n")));
+      list.append(line);
     }
-    section.body.appendChild(form(async () => {
-      if (out.value && await change("folders/exclude", { path: absolute(out.value) })) delete state.draft[`exclude:${f.name}`];
-    }, ...excludes));
-    section.body.appendChild(askFirst("Stop sharing", "Stop sharing, and forget what was allowed here? The files stay.",
-      (btn) => change("folders/remove", { name: f.name }, btn)));
-    root.appendChild(section);
-  }
-  if (state.unusedExclusions.length) {
-    const section = card("Kept out if shared again", "excluded earlier, in folders that are no longer shared");
-    section.body.appendChild(table(["Path", ""], state.unusedExclusions.map((x) => [
-      el("span", "cap-name", x), rowOf(button("Forget", (btn) => change("folders/include", { path: x }, btn))),
-    ])));
-    root.appendChild(section);
-  }
-}
-
-/** One switch per shared folder. */
-function folderSwitches(t) {
-  const box = el("div", "switches");
-  for (const name of state.workspaces) {
-    const blocked = t.needs_workspace && !t.keeps_out && (state.folders.find((f) => f.name === name)?.excluded.length > 0);
-    const label = el("label", "switch");
-    const input = el("input");
-    input.type = "checkbox";
-    input.checked = t.on && t.workspaces.includes(name) && !blocked;
-    input.disabled = blocked || (Boolean(t.missing) && !input.checked);
-    input.addEventListener("change", () => {
-      const rest = (t.on ? t.workspaces : []).filter((w) => w !== name && !t.blocked.includes(w));
-      const next = input.checked ? [...rest, name] : rest;
-      input.disabled = true;
-      change("tools", next.length ? { name: t.name, on: true, workspaces: next } : { name: t.name, on: false });
-    });
-    label.append(input, blocked ? `${name} (has excluded parts)` : name);
-    box.appendChild(label);
-  }
-  if (state.workspaces.length === 0) box.textContent = "share a folder first";
-  return box;
-}
-
-function renderTools(root) {
-  const section = card("Tools", "the gateway sees only tools that are on, and can run nothing else");
-  const rows = state.tools.map((t) => {
-    const name = el("div");
-    name.appendChild(el("div", "cap-name", t.name));
-    name.appendChild(el("div", "cap-desc", t.description || t.title || ""));
-    const stuck = t.on && t.needs_workspace && t.workspaces.every((w) => t.blocked.includes(w));
-    const status = t.missing || stuck
-      ? badge(t.missing || "held back", "neutral")
-      : badge(t.on ? "on" : "off", t.on ? "ok" : "neutral");
-    let toggle = "";
-    if (t.on) toggle = button("Turn off", (btn) => change("tools", { name: t.name, on: false }, btn));
-    else if (!t.missing && !t.needs_workspace) toggle = button("Turn on", (btn) => change("tools", { name: t.name, on: true }, btn));
-    return [
-      name,
-      status,
-      badge(t.risk === "ask" ? "asks you" : "runs freely", riskTone(t.risk)),
-      t.needs_workspace ? folderSwitches(t) : "none needed",
-      [t.software, t.software_version].filter(Boolean).join(" "),
-      toggle,
-    ];
-  });
-  section.body.appendChild(rows.length
-    ? table(["Tool", "State", "Consent", "Allowed in", "Software", ""], rows)
-    : emptyState("No tools", "The client registered nothing. See its log."));
-  section.body.appendChild(el("p", "hint",
-    "A tool that needs a key gets it in a terminal, so the key never passes through this page: " +
-    `'${state.snapshot?.program || "sc"}' key set <tool>`));
-  for (const message of state.toolErrors) section.body.appendChild(el("p", "hint", `Left out: ${message}`));
-  root.appendChild(section);
-}
-
-function renderGrants(root) {
-  const section = card("Grants", "permissions you gave to run a tool without asking");
-  if (state.grants.length === 0) {
-    section.body.appendChild(emptyState("No grants", "Tools that need consent ask every time."));
   } else {
-    // The daemon states each grant's local state. The UI does not infer it:
-    // guessing "active" is how someone trusts a permission that no longer exists.
-    section.body.appendChild(table(["Tool", "Workspace", "State", "Expires", ""], state.grants.map((g) => [
-      g.tool,
-      g.workspace,
-      badge(grantState(g), grantTone(g)),
-      g.expires || "never",
-      grantState(g) === "active"
-        ? button("Revoke", (btn) => change("grants/revoke", { id: g.id }, btn), true)
-        : "",
-    ])));
-  }
-  root.appendChild(section);
-}
-
-function renderJobs(root) {
-  const section = card("Jobs", "fixed commands the gateway started, newest first");
-  if (state.jobs.length === 0) {
-    section.body.appendChild(emptyState("No jobs on this node", "Commands started by the gateway appear here."));
-  } else {
-    section.body.appendChild(table(["Job", "Tool", "State", "Workspace", "Message"], state.jobs.map((j) => [
-      j.id, j.tool, badge(j.state, stateTone(j.state)), j.workspace, j.message,
-    ])));
-  }
-  root.appendChild(section);
-}
-
-function renderLogs(root) {
-  const section = card("Audit log", "append-only, local to this node; entries name every enforcement decision");
-  if (state.logs.length === 0) {
-    section.body.appendChild(emptyState("Audit log is empty", "Decisions appear here the moment they are made."));
-  } else {
-    const list = el("div", "log");
-    for (const entry of state.logs) {
-      const line = el("div", `log-line log-${entry.outcome || "ok"}`);
-      line.appendChild(el("span", "log-ts", entry.ts || ""));
-      line.appendChild(el("span", "log-action", entry.action || ""));
-      line.appendChild(el("span", `log-outcome log-outcome-${entry.outcome || "ok"}`, entry.outcome || ""));
-      const subject = el("span", "log-subject");
-      subject.textContent = entry.capability || entry.job_id || entry.node || "—";
-      line.appendChild(subject);
-      line.appendChild(el("span", "log-detail", entry.detail || ""));
-      list.appendChild(line);
+    if (!state.logs.length) {
+      root.append(emptyState("activity", "Nothing recorded yet", "Every decision this client makes is recorded here, refusals included."));
+      return;
     }
-    section.body.appendChild(list);
+    for (const entry of [...state.logs].reverse()) {
+      const [iconName, words] = LOG_LOOK[entry.action] || ["activity", entry.action];
+      const tone = { ok: "", blocked: "attention", error: "bad" }[entry.outcome] ?? "";
+      const title = [words, entry.capability && look(entry.capability).label, entry.scope && `in ${entry.scope}`].filter(Boolean).join(" ");
+      list.append(box(`event flat ${tone}`, icon(iconName, "tile"),
+        box("grow", el("div", "tool-name", title), el("div", "tool-note", plain(entry.detail || ""))),
+        el("time", "", entry.ts ? clock(entry.ts) : "")));
+    }
   }
-  root.appendChild(section);
+  root.append(list);
 }
+
+/* --------------------------------------------------------------------- router */
+
+const SCREENS = {
+  status: () => renderStatus,
+  approvals: () => renderApprovals,
+  activity: () => renderActivity,
+  mac: () => renderMac,
+  add: () => renderAdd,
+  folder: (name) => (root) => renderFolder(root, name),
+};
+
+function routeFromHash() {
+  const [screen, ...rest] = (window.location.hash || "").replace(/^#\/?/, "").split("/");
+  return SCREENS[screen] ? { screen, name: decodeURIComponent(rest.join("/")) } : { screen: "status", name: "" };
+}
+
+function navigate(path) {
+  window.location.hash = `#/${path}`;
+}
+
+/* What only the Mac app can do. It catches these addresses and opens the system's
+   own picker; the answer comes back as a "picked" event (app/src/main.rs). */
+const IN_APP = window.SARATHY_APP === true;
+
+function startAdding() {
+  if (IN_APP) window.location.href = "sarathy://pick-folder";
+  else navigate("add");
+}
+
+window.addEventListener("picked", (event) => addFolder(event.detail.path));
+
+function renderNav() {
+  const nav = document.getElementById("nav");
+  const item = (route, iconName, label, count = 0) => {
+    const active = route === [state.route.screen, state.route.name].filter(Boolean).join("/");
+    const btn = el("button", `nav-item${active ? " is-active" : ""}`);
+    btn.type = "button";
+    btn.dataset.key = `nav:${route}`;
+    if (active) btn.setAttribute("aria-current", "page");
+    btn.append(icon(iconName), el("span", "grow", label));
+    if (count) btn.append(el("span", "badge", String(count)));
+    btn.addEventListener("click", () => navigate(route));
+    return btn;
+  };
+  nav.replaceChildren(
+    item("status", "link-2", "Overview"),
+    item("approvals", "bell", "Waiting for you", state.approvals.length),
+    item("activity", "activity", "Activity"),
+    box("nav-head", el("span", "grow", "Shared"), iconButton("plus", "Share a folder", startAdding)),
+    ...state.folders.map((f) => item(`folder/${f.name}`, "folder", f.name)),
+    item("mac", "laptop", "This Mac"),
+  );
+}
+
+let focusNext = "";
 
 function renderMain() {
   const root = document.getElementById("content");
-  root.innerHTML = "";
-  switch (state.screen) {
-    case "approvals":
-      renderApprovals(root);
-      break;
-    case "folders":
-      renderFolders(root);
-      break;
-    case "tools":
-      renderTools(root);
-      break;
-    case "grants":
-      renderGrants(root);
-      break;
-    case "jobs":
-      renderJobs(root);
-      break;
-    case "logs":
-      renderLogs(root);
-      break;
-    default:
-      renderStatus(root);
+  const focused = focusNext || document.activeElement?.dataset?.key;
+  focusNext = "";
+  const scrolled = [...document.querySelectorAll("[data-scroll]")].map((n) => [n.dataset.scroll, n.scrollTop]);
+  const top = root.scrollTop;
+  const page = document.createDocumentFragment();
+  SCREENS[state.route.screen](state.route.name)(page);
+  renderNav();
+  root.replaceChildren(page);
+  root.scrollTop = top;
+  for (const [key, at] of scrolled) {
+    const node = document.querySelector(`[data-scroll="${CSS.escape(key)}"]`);
+    if (node) node.scrollTop = at;
   }
-  document.getElementById("screen-title").textContent =
-    (SCREENS.find((s) => s.id === state.screen) || SCREENS[0]).label;
+  if (focused) document.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  drawn = shown();
+}
+
+/** Whether a redraw would take away something the owner is in the middle of. */
+function busy() {
+  return Boolean(document.activeElement?.matches(".text, .select") || document.querySelector("#content .asking"));
 }
 
 /* ------------------------------------------------------------------ data load */
 
 /** What the current screen shows, so an unchanged screen is left alone. */
 function shown() {
-  const { approvals, tools, workspaces, toolErrors, grants, jobs, logs, services, snapshot, folders, unusedExclusions, pairing } = state;
+  const { approvals, tools, toolErrors, jobs, logs, services, snapshot, folders, unusedExclusions, pairing: pair, route, activity } = state;
+  const places = [tools, toolErrors, folders, snapshot?.program];
+  // The moving parts of the status would otherwise redraw the page on every poll.
+  const still = { ...snapshot, uptime_s: 0, checked_at: "", last_send: "", last_recv: "", last_heartbeat: "" };
   const data = {
-    approvals: [approvals],
-    folders: [folders, unusedExclusions, tools],
-    tools: [tools, workspaces, toolErrors, folders, snapshot?.program],
-    grants: [grants],
-    jobs: [jobs],
-    logs: [logs],
-    status: [{ ...snapshot, uptime_s: 0, checked_at: "" }, services, pairing],
+    status: [still, services, pair, places, unusedExclusions],
+    activity: [activity, jobs, logs],
+    folder: places,
+    mac: places,
   };
-  return JSON.stringify([state.screen, approvals.length, data[state.screen]]);
+  return JSON.stringify([route, approvals, folders, data[route.screen]]);
 }
 
 let drawn = "";
 
 async function refresh() {
-  const jobs = [
-    api("status").then((d) => {
-      // A counter that moves on every poll would redraw the screen on every poll.
+  const problems = [];
+  const load = (path, use) => api(path).then(use).catch((e) => problems.push(e.message));
+  await Promise.all([
+    load("status", (d) => {
       if (state.snapshot?.boot_id !== d.boot_id) {
         state.since = new Date(Date.now() - d.uptime_s * 1000).toLocaleString();
       }
       state.snapshot = d;
-    }).catch((e) => pushError(e.message)),
-    api("tools").then((d) => {
+    }),
+    load("tools", (d) => {
       state.tools = d.tools || [];
-      state.workspaces = d.workspaces || [];
       state.toolErrors = d.errors || [];
-    }).catch((e) => pushError(e.message)),
-    api("folders").then((d) => {
+    }),
+    load("folders", (d) => {
       state.folders = d.folders || [];
       state.unusedExclusions = d.unused_exclusions || [];
-    }).catch((e) => pushError(e.message)),
-    api("pairing").then((d) => (state.pairing = d)).catch((e) => pushError(e.message)),
-    api("grants").then((d) => (state.grants = d.grants || [])).catch((e) => pushError(e.message)),
-    api("jobs").then((d) => (state.jobs = d.jobs || [])).catch((e) => pushError(e.message)),
-    api("logs?limit=200").then((d) => (state.logs = d.entries || [])).catch((e) => pushError(e.message)),
-    api("services").then((d) => (state.services = d.services || [])).catch((e) => pushError(e.message)),
-    api("approvals").then((d) => (state.approvals = d.approvals || [])).catch((e) => pushError(e.message)),
-  ];
-  await Promise.all(jobs);
+    }),
+    load("pairing", (d) => (state.pairing = d)),
+    load("jobs", (d) => (state.jobs = d.jobs || [])),
+    load("logs?limit=200", (d) => (state.logs = d.entries || [])),
+    load("services", (d) => (state.services = d.services || [])),
+    load("approvals", (d) => (state.approvals = d.approvals || [])),
+  ]);
+  if (problems.length) {
+    offline = true;
+    showError("The client is not answering. It may have stopped.");
+  } else if (offline) {
+    offline = false;
+    showError("");
+  }
   // Redrawing replaces every button. Doing it on each poll would swallow a click
-  // that lands at that moment and drop keyboard focus.
-  if (shown() !== drawn && (drawn === "" || !busy())) {
-    drawn = shown();
-    renderNav();
+  // that lands at that moment.
+  if (shown() !== drawn && (drawn === "" || !busy())) renderMain();
+}
+
+let offline = false;
+
+/* ---------------------------------------------------------------------- start */
+
+async function go() {
+  state.route = routeFromHash();
+  renderMain();
+  document.getElementById("content").scrollTop = 0;
+  if (state.route.screen === "folder") {
+    await loadTree(state.route.name);
     renderMain();
   }
 }
 
-/* ---------------------------------------------------------------------- start */
-
-function boot() {
-  document.getElementById("shell-version").textContent = `sc shell ${VERSION}`;
-  window.addEventListener("hashchange", () => {
-    state.screen = screenFromHash();
-    drawn = shown();
-    renderNav();
-    renderMain();
-  });
-  state.screen = screenFromHash();
-  renderNav();
-  renderErrorBar();
-  renderMain();
-  refresh();
-  // The daemon is local, so a short poll keeps the status screen honest without
-  // being a busy loop. Paused when the tab is hidden.
+async function boot() {
+  window.addEventListener("hashchange", go);
+  await refresh();
+  await go();
+  // The client is local, so a short poll is cheap. Paused while nobody is looking.
   window.setInterval(() => {
     if (document.visibilityState === "visible") refresh();
   }, 4000);
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", boot);
-} else {
-  boot();
-}
+boot();

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -29,6 +30,7 @@ const Commands = `Managing a running client (add --json for machine-readable out
   status                                   link, health, what is waiting
   tools                                    every tool, on or off
   tools on <tool> [--workspace NAME]...    let the gateway use a tool
+  tools ask|free <tool> [--workspace NAME]  ask you each time, or run without asking
   tools off <tool>
   folders                                  shared folders and what is excluded
   folders add <path> [--name NAME]         share a folder; no tool is on for it yet
@@ -269,7 +271,7 @@ func cmdTools(c *client, args []string, asJSON bool) error {
 		if t["needs_workspace"] == true {
 			where = orDash(strings.Join(stringsOf(t["workspaces"]), ","))
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", str(t["name"]), state, yesNo(t["risk"] == "ask"), where,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", str(t["name"]), state, asks(t), where,
 			orDash(strings.TrimSpace(str(t["software"])+" "+str(t["software_version"]))), str(t["title"]))
 	}
 	if err := tw.Flush(); err != nil {
@@ -282,8 +284,43 @@ func cmdTools(c *client, args []string, asJSON bool) error {
 	return nil
 }
 
+// asks sums up the owner's choices over the folders a tool is on in, or says what
+// it would start with.
+func asks(t map[string]any) string {
+	modes, _ := t["modes"].(map[string]any)
+	if len(modes) == 0 {
+		return yesNo(t["risk"] == "ask")
+	}
+	free := []string{}
+	for name, raw := range modes {
+		if m, _ := raw.(map[string]any); m["mode"] == "free" {
+			free = append(free, name)
+		}
+	}
+	switch len(free) {
+	case 0:
+		return "yes"
+	case len(modes):
+		return "no"
+	}
+	sort.Strings(free)
+	return "not in " + strings.Join(free, ",")
+}
+
 func cmdSetTool(c *client, args []string) error {
-	usage := errors.New("usage: tools on <tool> [--workspace NAME]... | tools off <tool>")
+	usage := errors.New("usage: tools on <tool> [--workspace NAME]... | tools ask|free <tool> [--workspace NAME] | tools off <tool>")
+	if len(args) >= 2 && (args[0] == "ask" || args[0] == "free") {
+		fs := flag.NewFlagSet("tools "+args[0], flag.ContinueOnError)
+		where := fs.String("workspace", "", "the name of a shared folder")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return usage
+		}
+		return change(c, "/api/tools/mode", map[string]any{"name": args[1], "workspace": *where, "mode": args[0]},
+			args[1]+map[string]string{"ask": " now asks you each time.", "free": " now runs without asking."}[args[0]])
+	}
 	if len(args) < 2 || (args[0] != "on" && args[0] != "off") {
 		return usage
 	}

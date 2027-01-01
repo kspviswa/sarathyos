@@ -586,8 +586,10 @@ echo done > result.txt
 		}
 		return
 	}
+	// The owner's choice, not a demand: by default it would use their own login.
+	r.must("agents", map[string]any{"name": "claude.run", "sign_in": "key"})
 	if out, err := r.try("tools", "on", "claude.run"); err == nil || !strings.Contains(out, "sc key set") {
-		t.Fatalf("turned on without a key: %s", out)
+		t.Fatalf("turned on with a separate key chosen and none stored: %s", out)
 	}
 	const key = "sk-test-0123456789abcdef"
 	set := r.cmd("key", "set", "claude.run", "--as", "ANTHROPIC_API_KEY")

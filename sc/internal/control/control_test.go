@@ -44,6 +44,11 @@ func (f *fakeBackend) SetTool(name string, on bool, ws []string) error {
 	}
 	return f.note("tool %s %v %v", name, on, ws)
 }
+func (f *fakeBackend) SetToolMode(n, ws, m string) error { return f.note("mode %s %s %s", n, ws, m) }
+func (f *fakeBackend) SetAgentLogin(n, how string) error { return f.note("agent %s %s", n, how) }
+func (f *fakeBackend) Tree(ws, rel string) (map[string]any, error) {
+	return map[string]any{"folder": ws, "path": rel}, nil
+}
 func (f *fakeBackend) Decide(id string, d core.Decision) error {
 	f.source = d.Source
 	return f.note("decide %s %v %v %v", id, d.Approve, d.For, d.Always)

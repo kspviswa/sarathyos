@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -77,7 +78,7 @@ func usage(w io.Writer) {
   sc pair    [--gateway URL] [--wait 1h]   join a gateway
   sc run                                   run the client
   sc unpair                                forget the gateway
-  sc key set <tool> [--as NAME]            store a coding agent's key on this machine
+  sc key set <tool> [--as NAME]            give a coding agent a separate key
   sc key remove <tool>
   sc version
 
@@ -101,13 +102,14 @@ func addCommon(fs *flag.FlagSet, f *commonFlags) {
 
 // loadConfig resolves the config path, applying flag overrides on top.
 func loadConfig(f commonFlags) (config.Config, string, error) {
+	// Treated like --data-dir from here on. If it chose only the config file, a second
+	// client would run with the first one's keys, permissions and log.
+	if f.dataDir == "" {
+		f.dataDir = os.Getenv("SC_DATA_DIR")
+	}
 	dir := f.dataDir
 	if dir == "" {
-		if fromEnv := os.Getenv("SC_DATA_DIR"); fromEnv != "" {
-			dir = fromEnv
-		} else {
-			dir = config.DefaultDataDir
-		}
+		dir = config.DefaultDataDir
 	}
 	expanded, err := config.Expand(dir)
 	if err != nil {
@@ -217,13 +219,47 @@ func (d *daemon) Tools() []map[string]any {
 	for _, c := range list {
 		entry, _ := d.pol.AllowlistFor(c.Name)
 		on := d.core.WorkspaceNames(entry.Scopes)
-		out = append(out, map[string]any{
+		tool := map[string]any{
 			"name": c.Name, "title": c.Title, "description": c.Description, "risk": c.Risk,
 			"missing": d.missing(c), "on": entry.Enabled,
 			"needs_workspace": c.NeedsWorkspace, "workspaces": on,
 			"blocked": d.blockedIn(c, on), "keeps_out": c.KeepsOut,
 			"software": c.Provider, "software_version": c.ProviderVersion, "custom": d.custom[c.Name],
-		})
+			"modes": d.modes(c, entry, on),
+		}
+		if t, ok := d.templates.Get(c.Name); ok && len(t.Keys) > 0 {
+			_, _, stored := d.toolKey(c.Name)
+			tool["sign_in"], tool["has_key"] = d.agentLogin(c.Name), stored
+		}
+		out = append(out, tool)
+	}
+	return out
+}
+
+// modes says, for each folder a tool is on in, whether it asks. The key is empty for
+// a tool that needs no folder.
+func (d *daemon) modes(c registry.Capability, entry allowlist.Entry, on []string) map[string]any {
+	out := map[string]any{}
+	if !entry.Enabled {
+		return out
+	}
+	paths, _ := d.folderConfig()
+	mode := func(name, path string) {
+		m := map[string]any{"mode": allowlist.ConsentFree}
+		if d.pol.Asks(c.Name, path) {
+			if g, ok := d.pol.StandingGrant(c.Name, path); !ok {
+				m["mode"] = allowlist.ConsentAsk
+			} else if g.Expires != nil {
+				m["until"] = *g.Expires
+			}
+		}
+		out[name] = m
+	}
+	if !c.NeedsWorkspace {
+		mode("", "")
+	}
+	for _, name := range on {
+		mode(name, paths[name])
 	}
 	return out
 }
@@ -240,12 +276,51 @@ func (d *daemon) missing(c registry.Capability) string {
 	if t.Sandbox != nil && jobs.SandboxAvailable() != nil {
 		return "needs a sandbox"
 	}
-	if len(t.Keys) > 0 {
+	if len(t.Keys) > 0 && d.agentLogin(c.Name) == config.AgentKey {
 		if _, _, ok := d.toolKey(c.Name); !ok {
 			return "needs a key"
 		}
 	}
 	return ""
+}
+
+// agentLogin is how a coding agent signs in. A key stored before this was a choice
+// stays in use until the owner says otherwise.
+func (d *daemon) agentLogin(tool string) string {
+	if how := d.config().Agents[tool]; how != "" {
+		return how
+	}
+	if _, _, ok := d.toolKey(tool); ok {
+		return config.AgentKey
+	}
+	return config.AgentLogin
+}
+
+// SetAgentLogin is the owner's choice between their own setup and a separate key.
+func (d *daemon) SetAgentLogin(tool, how string) error {
+	if t, ok := d.templates.Get(tool); !ok || len(t.Keys) == 0 {
+		return fmt.Errorf("%s does not sign in to anything", tool)
+	}
+	if how != config.AgentLogin && how != config.AgentKey {
+		return fmt.Errorf("sign_in must be %s or %s", config.AgentLogin, config.AgentKey)
+	}
+	d.changeMu.Lock()
+	defer d.changeMu.Unlock()
+	if err := config.SetAgent(d.cfgPath, tool, how); err != nil {
+		return err
+	}
+	d.foldMu.Lock()
+	next := maps.Clone(d.cfg.Agents)
+	if next == nil {
+		next = map[string]string{}
+	}
+	next[tool] = how
+	d.cfg.Agents = next
+	d.foldMu.Unlock()
+	return d.aud.Record(audit.Entry{
+		Action: audit.ActionCapability, Outcome: audit.OutcomeOK, Actor: "owner",
+		Capability: tool, Detail: "signs in with: " + how,
+	})
 }
 
 // toolKey reads the store again each time: 'sc key' runs beside the daemon.
@@ -274,14 +349,8 @@ func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
 			return err
 		}
 	} else {
-		switch d.missing(c) {
-		case "":
-		case "needs a key":
-			return fmt.Errorf("%s needs a key first: run 'sc key set %s'", name, name)
-		case "needs a sandbox":
-			return fmt.Errorf("%s runs only in a sandbox, which this machine cannot provide yet", name)
-		default:
-			return fmt.Errorf("%s needs software that was not found on this machine", name)
+		if err := d.ready(c); err != nil {
+			return err
 		}
 		if !c.NeedsWorkspace && len(workspaces) > 0 {
 			return fmt.Errorf("%s does not take a workspace", name)
@@ -319,6 +388,93 @@ func (d *daemon) SetTool(name string, on bool, workspaces []string) error {
 	_ = d.aud.Record(audit.Entry{
 		Action: audit.ActionCapability, Outcome: audit.OutcomeOK, Actor: "owner",
 		Capability: name, Scope: strings.Join(workspaces, ","), Detail: detail,
+	})
+	return d.announce()
+}
+
+// ready refuses to turn on a tool that could not run.
+func (d *daemon) ready(c registry.Capability) error {
+	switch d.missing(c) {
+	case "":
+		return nil
+	case "needs a key":
+		return fmt.Errorf("%s is set to use a separate key and has none: run 'sc key set %s', or let it use your own login",
+			c.Name, c.Name)
+	case "needs a sandbox":
+		return fmt.Errorf("%s runs only in a sandbox, which this machine cannot provide yet", c.Name)
+	}
+	return fmt.Errorf("%s needs software that was not found on this machine", c.Name)
+}
+
+// SetToolMode is the owner's choice for one tool in one folder. Other folders keep
+// theirs.
+func (d *daemon) SetToolMode(name, workspace, mode string) error {
+	d.changeMu.Lock()
+	defer d.changeMu.Unlock()
+	c, ok := d.reg.Get(name)
+	if !ok {
+		return fmt.Errorf("no tool named %q", name)
+	}
+	if mode != "off" && mode != allowlist.ConsentAsk && mode != allowlist.ConsentFree {
+		return fmt.Errorf("mode must be off, %s or %s", allowlist.ConsentAsk, allowlist.ConsentFree)
+	}
+	path := ""
+	if c.NeedsWorkspace {
+		paths, _ := d.folderConfig()
+		if path, ok = paths[workspace]; !ok {
+			return fmt.Errorf("%s works inside a shared folder; %q is not one", name, workspace)
+		}
+	} else if workspace != "" {
+		return fmt.Errorf("%s does not take a folder", name)
+	}
+	entry, _ := d.pol.AllowlistFor(name)
+	scopes := slices.DeleteFunc(slices.Clone(entry.Scopes), func(s string) bool { return s == path })
+	if mode == "off" {
+		if !entry.Enabled {
+			return nil
+		}
+		// A row with no folder left would mean every folder.
+		if len(scopes) == 0 {
+			if err := d.pol.RemoveAllowlist(name); err != nil {
+				return err
+			}
+		} else if err := d.pol.SetAllowlist(allowlist.Entry{
+			Capability: name, Scopes: scopes, Enabled: true, Source: allowlist.SourceUI,
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := d.ready(c); err != nil {
+			return err
+		}
+		if c.NeedsWorkspace {
+			if !entry.Enabled {
+				scopes = nil // what a switched-off row lists was not chosen now
+			}
+			if len(d.blockedIn(c, []string{workspace})) > 0 {
+				return fmt.Errorf("%s cannot be kept out of what you excluded in %s, so it stays off there", name, workspace)
+			}
+			scopes = append(scopes, path)
+		}
+		if mode == allowlist.ConsentAsk {
+			if err := d.pol.RevokeCovering(name, path); err != nil {
+				return err
+			}
+		}
+		// The choice goes in with the row: a tool must not run freely for the moment
+		// between turning it on and telling it to ask.
+		if err := d.pol.SetAllowlist(allowlist.Entry{
+			Capability: name, Scopes: scopes, Enabled: true, Source: allowlist.SourceUI,
+			Consent: map[string]string{path: mode},
+		}); err != nil {
+			return err
+		}
+	}
+	_ = d.aud.Record(audit.Entry{
+		Action: audit.ActionCapability, Outcome: audit.OutcomeOK, Actor: "owner",
+		Capability: name, Scope: workspace, Detail: map[string]string{
+			"off": "tool turned off", allowlist.ConsentAsk: "asks the owner", allowlist.ConsentFree: "runs without asking",
+		}[mode],
 	})
 	return d.announce()
 }
@@ -517,7 +673,8 @@ func newDaemon(ctx context.Context, cfg config.Config, cfgPath string) (*daemon,
 		Workspaces: cfg.Workspaces, Excluded: cfg.Excluded, NeutralDir: neutral, Logger: logger, Paired: d.id.Paired(),
 		HeartbeatInterval: cfg.Gateway.HeartbeatInterval.D(),
 		ControlPort:       cfg.Control.Port, ToolKey: d.toolKey,
-		Private: []string{cfg.Paths.DataDir, cfg.Paths.Keyring, cfg.Paths.State, cfg.Paths.AuditLog, cfg.Paths.Tools},
+		OwnLogin: func(tool string) bool { return d.agentLogin(tool) == config.AgentLogin },
+		Private:  []string{cfg.Paths.DataDir, cfg.Paths.Keyring, cfg.Paths.State, cfg.Paths.AuditLog, cfg.Paths.Tools},
 	})
 	return d, err
 }
@@ -829,7 +986,10 @@ func keyCommand(args []string) error {
 	if err := keys.Set(keyring.ToolKeyPrefix+tool, as+"="+value); err != nil {
 		return err
 	}
-	fmt.Printf("Stored on this machine. Now: sc tools on %s --workspace NAME\n", tool)
+	fmt.Printf("Stored on this machine for %s.\n", tool)
+	if cfg.Agents[tool] == config.AgentLogin {
+		fmt.Println("It is set to use your own login; choose \"Separate key\" in the app to use this instead.")
+	}
 	return nil
 }
 

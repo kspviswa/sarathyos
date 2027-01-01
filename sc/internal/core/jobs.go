@@ -104,7 +104,9 @@ func (c *Core) planJob(req jobRequest) (jobs.Command, location, error) {
 		cmd.Sandbox.ControlPort, cmd.Sandbox.Hidden = c.opts.ControlPort, c.opts.Private
 		cmd.Sandbox.Excluded = loc.excluded
 	}
-	if len(tpl.Keys) > 0 {
+	if len(tpl.Keys) > 0 && c.opts.OwnLogin != nil && c.opts.OwnLogin(tpl.Name) {
+		cmd.UseLogin(tpl.Login)
+	} else if len(tpl.Keys) > 0 {
 		var name, value string
 		ok := false
 		if c.opts.ToolKey != nil {

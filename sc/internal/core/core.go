@@ -81,7 +81,9 @@ type Options struct {
 	// ToolKey returns the credential the owner stored for a tool, as the
 	// environment variable to put it in and its value.
 	ToolKey func(tool string) (name, value string, ok bool)
-	Logger  *slog.Logger
+	// OwnLogin reports whether an agent signs in with the owner's own setup instead.
+	OwnLogin func(tool string) bool
+	Logger   *slog.Logger
 	// BootID identifies this daemon run, so the gateway can tell that jobs from an
 	// earlier one are gone.
 	BootID string
@@ -282,10 +284,30 @@ func (c *Core) Offer() []map[string]any {
 		if capability.NeedsWorkspace && len(names) == 0 {
 			continue
 		}
+		capability.Risk = c.offeredRisk(capability.Name, names)
 		out = append(out, capability.Offer(names))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["name"].(string) < out[j]["name"].(string) })
 	return out
+}
+
+// offeredRisk tells the gateway whether the owner is asked, as the owner set it. A
+// tool that asks in one folder is offered as asking, which is never a promise broken.
+func (c *Core) offeredRisk(tool string, names []string) string {
+	workspaces, _, _ := c.folders()
+	places := []string{""}
+	if len(names) > 0 {
+		places = places[:0]
+		for _, n := range names {
+			places = append(places, workspaces[n])
+		}
+	}
+	for _, p := range places {
+		if c.pol.Asks(tool, p) {
+			return registry.RiskAsk
+		}
+	}
+	return registry.RiskAuto
 }
 
 // WorkspaceNames translates folders back to the names the owner gave them.

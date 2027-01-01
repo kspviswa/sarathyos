@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"sarathyos/sc/internal/allowlist"
 	"sarathyos/sc/internal/audit"
 	"sarathyos/sc/internal/config"
 	"sarathyos/sc/internal/folders"
@@ -65,6 +66,63 @@ func (d *daemon) Folders() map[string]any {
 		}
 	}
 	return map[string]any{"folders": list, "unused_exclusions": unused}
+}
+
+// maxListed bounds one level of the tree; a folder of generated files can hold
+// hundreds of thousands.
+const maxListed = 1000
+
+// Tree lists one level of a shared folder for the owner to tick, folders first.
+func (d *daemon) Tree(workspace, rel string) (map[string]any, error) {
+	workspaces, excluded := d.folderConfig()
+	root, ok := workspaces[workspace]
+	if !ok {
+		return nil, fmt.Errorf("no folder named %q is shared", workspace)
+	}
+	dir := filepath.Join(root, rel)
+	if filepath.IsAbs(rel) || !allowlist.Contains(root, dir) {
+		return nil, fmt.Errorf("%q is outside the shared folder", rel)
+	}
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be opened: %w", dir, err)
+	}
+	// Exclusions are stored as the disk spells them, so this listing can be compared
+	// with them as text.
+	dir = folders.Real(dir)
+	within := func(above, path string) bool { return path == above || strings.HasPrefix(path, above+"/") }
+	entries := []map[string]any{}
+	for _, e := range list {
+		if e.Name() == ".DS_Store" {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		out, part, auto := false, false, false
+		for _, x := range excluded {
+			out = out || within(x, path)
+			part = part || (x != path && within(path, x))
+			// The repository's store holds copies, so it goes with any exclusion.
+			auto = auto || (e.Name() == ".git" && x != path && within(dir, x))
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			out = out || folders.InAny(excluded, path)
+		}
+		entries = append(entries, map[string]any{
+			"name": e.Name(), "path": path, "dir": e.IsDir(), "link": e.Type()&os.ModeSymlink != 0,
+			"out": out || auto, "part": part && !out, "auto": auto && !out,
+		})
+	}
+	slices.SortStableFunc(entries, func(a, b map[string]any) int {
+		if a["dir"] != b["dir"] {
+			if a["dir"] == true {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a["name"].(string)), strings.ToLower(b["name"].(string)))
+	})
+	more := max(0, len(entries)-maxListed)
+	return map[string]any{"entries": entries[:len(entries)-more], "more": more}, nil
 }
 
 // AddFolder shares a folder under a name. No tool is turned on for it.

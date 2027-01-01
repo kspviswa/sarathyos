@@ -71,6 +71,24 @@ func SetExcluded(path, target string, on bool) error {
 	})
 }
 
+// SetAgent records how a coding agent signs in.
+func SetAgent(path, name, how string) error {
+	return edit(path, func(root *yaml.Node) error {
+		m, err := child(root, "agents", yaml.MappingNode)
+		if err != nil {
+			return err
+		}
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == name {
+				m.Content[i+1].SetString(how)
+				return nil
+			}
+		}
+		m.Content = append(m.Content, text(name), text(how))
+		return nil
+	})
+}
+
 func text(s string) *yaml.Node {
 	n := &yaml.Node{}
 	n.SetString(s)

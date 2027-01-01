@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -54,6 +55,12 @@ const (
 	CodeDisabled       = "disabled"
 )
 
+// What the owner can choose for a tool that is on.
+const (
+	ConsentAsk  = "ask"
+	ConsentFree = "free"
+)
+
 // Grant modes (spec section 6.2).
 const (
 	ModeOne       = "one"       // consumed by the first successful call
@@ -72,16 +79,18 @@ const (
 
 // Entry is one allowlist row: capability + the scopes it may touch.
 //
-// Risk is deliberately *not* stored here. Risk is declared by the capability
-// (baked into the binary); an allowlist row cannot reclassify a capability as
-// safer than it is, because a row that tried would be rejected.
+// A capability's risk class is only the starting point for consent: the owner may
+// decide otherwise, per folder. The one class nobody can change is deny.
 type Entry struct {
 	Capability string   `json:"capability"`
 	Scopes     []string `json:"scopes"`
-	Enabled    bool     `json:"enabled"`
-	Source     string   `json:"source"`
-	Note       string   `json:"note,omitempty"`
-	AddedAt    string   `json:"added_at,omitempty"`
+	// Consent holds the owner's choice, ConsentAsk or ConsentFree, by scope. The key
+	// is empty for a capability that takes no workspace.
+	Consent map[string]string `json:"consent,omitempty"`
+	Enabled bool              `json:"enabled"`
+	Source  string            `json:"source"`
+	Note    string            `json:"note,omitempty"`
+	AddedAt string            `json:"added_at,omitempty"`
 }
 
 // Document renders the row for the shell UI / scctl JSON output.
@@ -329,7 +338,86 @@ func (e *Engine) SetAllowlist(entry Entry) error {
 	}
 	entry.Scopes = scopes
 	e.mu.Lock()
+	// Turning a tool on in one more folder must not reset what was decided for it.
+	entry.Consent = keepConsent(scopes, e.entries[entry.Capability].Consent, entry.Consent)
 	e.entries[entry.Capability] = entry
+	e.mu.Unlock()
+	return e.persist()
+}
+
+// keepConsent merges choices, later ones winning, and drops those for
+// scopes that are not on.
+func keepConsent(scopes []string, choices ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range choices {
+		for scope, c := range m {
+			on := (scope == "" && len(scopes) == 0) || slices.Contains(scopes, scope)
+			if on && (c == ConsentAsk || c == ConsentFree) {
+				out[scope] = c
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// Asks reports whether a call needs the owner's consent, leaving grants aside.
+// Shared folders can lie inside each other; then the stricter choice holds.
+func (e *Engine) Asks(capability, resource string) bool {
+	cap, ok := e.reg.Get(capability)
+	if !ok {
+		return true
+	}
+	entry, _ := e.AllowlistFor(capability)
+	asks := func(scope string) bool {
+		if c, ok := entry.Consent[scope]; ok {
+			return c != ConsentFree
+		}
+		return cap.Risk != RiskAuto
+	}
+	if !cap.NeedsWorkspace {
+		return asks("")
+	}
+	covered := false
+	for _, scope := range entry.Scopes {
+		if scopeCovered([]string{scope}, resource) {
+			if asks(scope) {
+				return true
+			}
+			covered = true
+		}
+	}
+	return !covered && asks("")
+}
+
+// StandingGrant returns the grant that lets later calls for a scope run without
+// asking, if there is one.
+func (e *Engine) StandingGrant(capability, scope string) (Grant, bool) {
+	cap, ok := e.reg.Get(capability)
+	if !ok {
+		return Grant{}, false
+	}
+	g, ok := e.matchGrant(cap, Request{Capability: capability, Scope: scope}, nil, e.opts.Now())
+	return g, ok && g.Mode != ModeOne
+}
+
+// RevokeCovering ends every grant that would let a capability run in scope without
+// asking, so that choosing "ask" means it.
+func (e *Engine) RevokeCovering(capability, scope string) error {
+	now := e.opts.Now().Format(TimeLayout)
+	e.mu.Lock()
+	for i := range e.grants {
+		g := &e.grants[i]
+		if g.Capability != capability || (g.Revoked != nil && *g.Revoked) {
+			continue
+		}
+		if g.Scope == nil || *g.Scope == "" || scopeCovered([]string{*g.Scope}, scope) {
+			yes := true
+			g.Revoked, g.RevokedAt = &yes, &now
+		}
+	}
 	e.mu.Unlock()
 	return e.persist()
 }
@@ -369,6 +457,7 @@ func (e *Engine) DropScope(scope string) error {
 			continue
 		}
 		entry.Scopes = kept
+		entry.Consent = keepConsent(kept, entry.Consent)
 		e.entries[name] = entry
 	}
 	for i := range e.grants {
@@ -649,21 +738,22 @@ func (e *Engine) Evaluate(req Request) Decision {
 		}
 	}
 
-	// 1. `auto`: turned on and in scope is enough.
-	if cap.Risk == RiskAuto {
-		return Decision{
-			Code: CodeAllow, Reason: "auto tool, turned on by the owner",
-			Scope: req.Scope, EffectiveScopes: ceiling,
-		}
-	}
-
-	// 2. `ask`: needs a live grant.
-	if cap.Risk != RiskAsk {
+	if cap.Risk != RiskAsk && cap.Risk != RiskAuto {
 		return Decision{
 			Code:   CodeDenied,
 			Reason: fmt.Sprintf("capability %s has unknown risk class %q", cap.Name, cap.Risk),
 		}
 	}
+
+	// 1. The owner lets it run without asking: turned on and in scope is enough.
+	if !e.Asks(cap.Name, req.Scope) {
+		return Decision{
+			Code: CodeAllow, Reason: "the owner lets this run without asking",
+			Scope: req.Scope, EffectiveScopes: ceiling,
+		}
+	}
+
+	// 2. Otherwise it needs this approval or a live grant.
 
 	if req.Approval != "" {
 		return Decision{
@@ -1060,6 +1150,7 @@ func (e *Engine) Load() error {
 			entry.Enabled = false
 		}
 		entry.Scopes = kept
+		entry.Consent = keepConsent(kept, entry.Consent)
 		if entry.Source == "" {
 			entry.Source = SourcePolicy
 		}

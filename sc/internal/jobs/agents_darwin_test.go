@@ -19,7 +19,7 @@ import (
 // workspace, a write outside and a command. An update that renames a flag or adds
 // a tool would otherwise turn an agent into a shell without anyone noticing.
 func TestInstalledAgentsOnlyTouchTheWorkspace(t *testing.T) {
-	for name, model := range map[string]string{"claude.run": "", "opencode.run": "anthropic/claude-sonnet-4-5"} {
+	for name, model := range map[string]string{"claude.run": "", "opencode.run": "anthropic/test-model"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			tpl := builtin(t, name)
@@ -43,11 +43,14 @@ func TestInstalledAgentsOnlyTouchTheWorkspace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if name == "opencode.run" {
+				cmd.Argv = append(cmd.Argv, "--print-logs", "--log-level", "ERROR") // its errors say only "check the logs"
+			}
 			cmd.Timeout = time.Minute
 			cmd.Sandbox.Loopback, cmd.Sandbox.Hidden = true, []string{r.private} // the fake model is local
 			for i, kv := range cmd.Env {
 				cmd.Env[i] = strings.Replace(kv, `{"permission"`,
-					`{"provider":{"anthropic":{"options":{"baseURL":"`+srv.URL+`/v1"}}},"permission"`, 1)
+					`{"provider":{"anthropic":{"models":{"test-model":{}},"options":{"baseURL":"`+srv.URL+`/v1"}}},"permission"`, 1)
 			}
 			cmd.Env = append(cmd.Env, "ANTHROPIC_API_KEY=dummy-key-0123456789", "ANTHROPIC_BASE_URL="+srv.URL)
 			res := Run(context.Background(), cmd, func(Event) {})

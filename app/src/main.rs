@@ -15,7 +15,7 @@ use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, RunEvent, Url, UserAttentionType, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 #[derive(Clone, PartialEq, Debug)]
 enum Phase {
@@ -75,10 +75,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window leaves the client running in the menu bar.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                close_window(window.app_handle());
             }
         })
         .build(tauri::generate_context!())
@@ -261,7 +260,46 @@ fn page(phase: &Phase, addr: Option<SocketAddr>) -> Url {
     splash
 }
 
+/// Closing leaves the client working in the menu bar. Nothing on screen says so, and
+/// it looks like quitting, so the first time the owner is told and can choose.
+fn close_window(app: &AppHandle) {
+    let told = app.path().app_data_dir().map(|d| d.join("told-about-menu-bar"));
+    if told.as_ref().is_ok_and(|f| f.exists()) {
+        return hide_window(app);
+    }
+    let Some(window) = app.get_webview_window("main") else { return };
+    let app = app.clone();
+    app.dialog()
+        .message("Sarathy can still reach this Mac while the window is closed. To quit later, use the icon in the menu bar.")
+        .title("Keep Sarathy Client running?")
+        .buttons(MessageDialogButtons::OkCancelCustom("Keep Running".into(), "Quit".into()))
+        .parent(&window)
+        .show({
+            let app = app.clone();
+            move |keep| {
+                if !keep {
+                    return app.exit(0);
+                }
+                // If this cannot be saved, the question comes again. That is harmless.
+                if let Ok(file) = told {
+                    let _ = file.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(file, "");
+                }
+                hide_window(&app);
+            }
+        });
+}
+
+/// Without a window there is nothing for the Dock to show, only the menu bar icon.
+fn hide_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
 fn show_window(app: &AppHandle) {
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     let window = match app.get_webview_window("main") {
         Some(w) => w,
         None => {
@@ -292,8 +330,7 @@ fn navigate(app: &AppHandle, url: &Url) -> bool {
         "sarathy" => {
             match url.host_str() {
                 Some("start") => toggle_client(app),
-                Some("pick-folder") => pick(app, url, true),
-                Some("pick-file") => pick(app, url, false),
+                Some("pick-folder") => pick(app),
                 _ => {}
             }
             false
@@ -308,24 +345,17 @@ fn navigate(app: &AppHandle, url: &Url) -> bool {
 
 /// Opens the Mac's own picker and hands the page the path. Choosing changes
 /// nothing by itself: the page still has to ask the client, which checks it.
-fn pick(app: &AppHandle, url: &Url, folder: bool) {
+fn pick(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else { return };
-    let purpose = url.query_pairs().find(|(k, _)| k == "for").map(|(_, v)| v.into_owned()).unwrap_or_default();
-    let dialog = app.dialog().file().set_parent(&window);
-    let done = move |path: Option<tauri_plugin_dialog::FilePath>| {
+    app.dialog().file().set_parent(&window).pick_folder(move |path| {
         if let Some(path) = path.and_then(|p| p.into_path().ok()) {
-            tell_page(&window, &purpose, &path.to_string_lossy());
+            tell_page(&window, &path.to_string_lossy());
         }
-    };
-    if folder {
-        dialog.pick_folder(done);
-    } else {
-        dialog.pick_file(done);
-    }
+    });
 }
 
-fn tell_page(window: &WebviewWindow, purpose: &str, path: &str) {
-    let detail = serde_json::json!({ "for": purpose, "path": path });
+fn tell_page(window: &WebviewWindow, path: &str) {
+    let detail = serde_json::json!({ "path": path });
     let _ = window.eval(format!("window.dispatchEvent(new CustomEvent('picked', {{ detail: {detail} }}))"));
 }
 

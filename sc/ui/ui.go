@@ -8,7 +8,7 @@
 //  2. **Local-only.** Every request goes to the daemon's control surface on
 //     127.0.0.1. The page has no code path that could reach the gateway.
 //  3. **Honest.** Screens render the daemon's real state, including "not paired",
-//     "no grants" and "not found". Empty states are first-class, not a loading
+//     "nothing is on" and "not found". Empty states are first-class, not a loading
 //     spinner that never resolves.
 package ui
 
@@ -17,11 +17,11 @@ import (
 	"io/fs"
 )
 
-//go:embed index.html app.js styles.css
+//go:embed index.html app.js icons.js styles.css
 var files embed.FS
 
-// FS returns the shell assets rooted so that "index.html", "app.js" and
-// "styles.css" are at the top level.
+// FS returns the shell assets rooted so that "index.html" and its
+// neighbours are at the top level.
 func FS() fs.FS {
 	sub, err := fs.Sub(files, ".")
 	if err != nil {

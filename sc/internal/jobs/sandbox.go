@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,98 @@ type Sandbox struct {
 	Hidden []string
 	// Excluded are paths inside the workspace the owner keeps out of reach.
 	Excluded []string
+	// Login lets an agent sign in as the owner already has on this machine.
+	Login *Login
+}
+
+// Login is the part of the owner's home an agent needs to be signed in and set up
+// as usual. Everything else there, such as other projects' transcripts, stays hidden.
+type Login struct {
+	// Copy are settings, relative to the home folder. The job gets copies, so
+	// nothing it is talked into can change what the owner's own sessions run.
+	Copy []string
+	// Link are login files the agent itself may have to renew. A renewed login that
+	// was thrown away with the job would sign the owner out.
+	Link []string
+	// Keychain opens the login keychain, where Claude Code keeps its login on a Mac.
+	Keychain bool
+	// Loopback allows local ports, since the owner may have set up a model server on
+	// this machine. The client's own page stays refused.
+	Loopback bool
+}
+
+// place puts the owner's setup into the job's empty home.
+func (l *Login) place(owner, home string) error {
+	put := func(rel string, how func(from, to string) error) error {
+		from, to := filepath.Join(owner, rel), filepath.Join(home, rel)
+		if _, err := os.Stat(from); err != nil {
+			return nil // not everybody has every file
+		}
+		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+			return err
+		}
+		return how(from, to)
+	}
+	for _, rel := range l.Copy {
+		if err := put(rel, func(from, to string) error {
+			raw, err := os.ReadFile(from)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(to, raw, 0o600)
+		}); err != nil {
+			return err
+		}
+	}
+	links := l.Link
+	if l.Keychain {
+		links = append([]string{keychains}, links...)
+	}
+	for _, rel := range links {
+		if err := put(rel, os.Symlink); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const keychains = "Library/Keychains"
+
+// secrets are the values in the login files, to be blanked out of the output.
+func (l *Login) secrets(owner string) []string {
+	var out []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for _, x := range v {
+				walk(x)
+			}
+		case string:
+			if len(v) >= 16 { // shorter ones would blank out ordinary words
+				out = append(out, v)
+			}
+		}
+	}
+	for _, rel := range l.Link {
+		var doc any
+		if raw, err := os.ReadFile(filepath.Join(owner, rel)); err == nil && json.Unmarshal(raw, &doc) == nil {
+			walk(doc)
+		}
+	}
+	return out
+}
+
+// UseLogin makes the command sign in as the owner.
+func (c *Command) UseLogin(l *Login) {
+	if c.Sandbox == nil || l == nil {
+		return
+	}
+	c.Sandbox.Login = l
+	c.Sandbox.Loopback = c.Sandbox.Loopback || l.Loopback
+	if owner, err := os.UserHomeDir(); err == nil {
+		c.Secrets = append(c.Secrets, l.secrets(owner)...)
+	}
 }
 
 // ErrNoSandbox means this system cannot confine a job. Callers refuse the job:
@@ -76,6 +169,16 @@ func confine(c Command) (box, error) {
 	if err := os.Mkdir(home, 0o700); err != nil {
 		b.remove()
 		return box{}, err
+	}
+	if c.Sandbox.Login != nil {
+		owner, err := os.UserHomeDir()
+		if err == nil {
+			err = c.Sandbox.Login.place(owner, home)
+		}
+		if err != nil {
+			b.remove()
+			return box{}, fmt.Errorf("prepare the agent's login: %w", err)
+		}
 	}
 	for _, kv := range c.Env {
 		if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "TMPDIR=") {

@@ -712,3 +712,71 @@ func TestNoWorkspacesMeansNoFileAccess(t *testing.T) {
 		t.Error("a node with no workspaces served /etc/passwd")
 	}
 }
+
+// The owner decides which tools ask, in both directions and per folder. A tool that
+// ignored the choice would either run behind their back or nag them.
+func TestTheOwnerDecidesWhatAsks(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	inner := filepath.Join(a, "inner")
+	if err := os.Mkdir(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.New()
+	for name, risk := range map[string]string{"t.auto": RiskAuto, "t.ask": RiskAsk} {
+		if err := reg.Register(registry.Capability{
+			Name: name, Version: "1.0.0", Kind: registry.KindTool, Risk: risk, Schema: map[string]any{},
+			NeedsWorkspace: true, Scopes: []string{a, b, inner},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetState(name, registry.StateEnabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := filepath.Join(t.TempDir(), "state.json")
+	e := New(reg, Options{Node: "n", StatePath: state})
+	set := func(tool string, scopes []string, consent map[string]string) {
+		t.Helper()
+		if err := e.SetAllowlist(Entry{Capability: tool, Scopes: scopes, Enabled: true, Consent: consent}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(when, tool, scope, code string) {
+		t.Helper()
+		if d := e.Evaluate(Request{Capability: tool, Scope: scope}); d.Code != code {
+			t.Errorf("%s: %s = %s (%s), want %s", when, tool, d.Code, d.Reason, code)
+		}
+	}
+	set("t.auto", []string{a, b}, map[string]string{a: ConsentAsk})
+	set("t.ask", []string{a, b}, map[string]string{a: ConsentFree})
+	check := func(when string) {
+		want(when, "t.auto", a, CodeNeedsApproval)
+		want(when, "t.auto", b, CodeAllow)
+		want(when, "t.ask", a, CodeAllow)
+		want(when, "t.ask", b, CodeNeedsApproval)
+	}
+	check("as chosen")
+	e = New(reg, Options{Node: "n", StatePath: state})
+	check("after a restart")
+
+	set("t.ask", []string{a, b, inner}, map[string]string{inner: ConsentAsk})
+	want("added a folder", "t.ask", a, CodeAllow)
+	want("stricter folder inside a free one", "t.ask", inner, CodeNeedsApproval)
+
+	// A folder taken away and given back starts from the tool's own default.
+	if err := e.DropScope(a); err != nil {
+		t.Fatal(err)
+	}
+	set("t.ask", []string{a, b}, nil)
+	want("shared again", "t.ask", a, CodeNeedsApproval)
+
+	// Choosing "ask" has to end permissions given earlier, or nothing would change.
+	if _, err := e.AddGrant(Grant{Capability: "t.ask", Scope: &b, Mode: ModePerpetual}); err != nil {
+		t.Fatal(err)
+	}
+	want("always approved", "t.ask", b, CodeAllow)
+	if err := e.RevokeCovering("t.ask", b); err != nil {
+		t.Fatal(err)
+	}
+	want("asks again", "t.ask", b, CodeNeedsApproval)
+}

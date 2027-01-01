@@ -97,6 +97,21 @@ func sandboxArgv(c Command, program, tmp string) ([]string, error) {
 	rules.WriteString(protectedRules)
 	rule("(allow file-write* (subpath %s))", tmp)
 	rule("(allow network-outbound (subpath %s))", tmp)
+	if l := c.Sandbox.Login; l != nil {
+		for _, rel := range l.Link {
+			f := filepath.Join(home, rel)
+			if real, err := filepath.EvalSymlinks(f); err == nil {
+				f = real
+			}
+			rule("(allow file-read-data file-write* (literal %s))", f)
+		}
+		if l.Keychain {
+			dir := filepath.Join(home, keychains)
+			rules.WriteString(`(allow mach-lookup (global-name "com.apple.SecurityServer"))` + "\n")
+			rule("(allow file-read-data (subpath %s))", dir)
+			rule(`(allow file-write* (require-all (subpath %s) (regex #"/login\.keychain-db[^/]*$")))`, dir)
+		}
+	}
 	switch {
 	case c.Sandbox.Loopback && c.Sandbox.ControlPort > 0:
 		fmt.Fprintf(&rules, "(deny network-outbound (remote ip \"localhost:%d\"))\n", c.Sandbox.ControlPort)

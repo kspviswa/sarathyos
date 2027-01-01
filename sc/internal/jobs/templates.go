@@ -47,9 +47,12 @@ type Template struct {
 	Sandbox *Sandbox
 	// Stdin names the input fed to the program instead of put on its command line.
 	Stdin string
-	// Keys are the environment variables one of which the owner must supply with
-	// 'sc key set' before this tool can run.
+	// Keys are the environment variables a separate key may be given in. A tool that
+	// has any is an agent, and signs in with the owner's own setup or such a key,
+	// whichever the owner chose.
 	Keys []string
+	// Login is the owner's own setup of that agent.
+	Login *Login
 	// Custom marks a tool the owner defined.
 	Custom bool
 }
@@ -277,13 +280,18 @@ func DefaultTemplates() []Template {
 			// settings are ignored because they can name programs to start.
 			words("claude", "-p", "--tools", "Read,Edit,Write,Glob,Grep", "--permission-mode", "acceptEdits",
 				"--setting-sources", "user", "--strict-mcp-config", "--no-session-persistence"),
-			[]string{".local/share/claude"}, nil, []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"}),
+			[]string{".local/share/claude"}, nil, []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"},
+			&Login{Copy: []string{".claude/settings.json", ".claude/CLAUDE.md"}, Link: []string{".claude/.credentials.json"}, Keychain: true}),
 		agent("opencode.run", "opencode",
-			with(words("opencode", "run", "--pure"), Arg{Literal: "--model"}, Arg{Format: "{model}"}),
+			with(words("opencode", "run", "--pure"), Arg{Literal: "--model", Flag: "model"}, Arg{Format: "{model}"}),
 			[]string{".opencode/bin"}, []string{
 				`OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny","read":"allow","edit":"allow","glob":"allow","grep":"allow","list":"allow"},"share":"disabled","autoupdate":false}`,
 				"OPENCODE_DISABLE_PROJECT_CONFIG=1",
-			}, []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"}),
+			}, []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"},
+			&Login{
+				Copy: []string{".config/opencode/opencode.json", ".config/opencode/opencode.jsonc", ".config/opencode/config.json"},
+				Link: []string{".local/share/opencode/auth.json"}, Loopback: true,
+			}),
 		{
 			Name: "xcode.schemes", Title: "List Xcode schemes", NeedsWorkspace: true, Risk: ask, Timeout: 2 * time.Minute,
 			Description: "List the schemes and targets of the Xcode project in a workspace.",
@@ -337,20 +345,19 @@ func DefaultTemplates() []Template {
 
 // agent is a coding agent that may read and edit files in the workspace and
 // nothing else. It cannot run commands: tests are a separate tool.
-func agent(name, title string, argv []Arg, reads, env, keys []string) Template {
+func agent(name, title string, argv []Arg, reads, env, keys []string, login *Login) Template {
 	props := map[string]any{"prompt": map[string]any{
 		"type": "string", "minLength": 1, "maxLength": 20000,
 		"description": "What to do. It can read and edit files in the workspace but cannot run commands.",
 	}}
 	required := []any{"prompt"}
 	if name == "opencode.run" {
-		props["model"] = text("^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._:/-]*$", "provider/model, matching the key stored on the node.")
-		required = append(required, "model")
+		props["model"] = text("^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._:/-]*$", "provider/model. Leave it out to use the one the node's owner set up.")
 	}
 	return Template{
 		Name: name, Title: title, NeedsWorkspace: true, Risk: registry.RiskAsk, Timeout: 30 * time.Minute,
 		Description: "Have " + title + " read and edit files in a workspace. It cannot run commands.",
-		Argv:        argv, Env: env, Stdin: "prompt", Keys: keys,
+		Argv:        argv, Env: env, Stdin: "prompt", Keys: keys, Login: login,
 		Sandbox: &Sandbox{Reads: reads}, Schema: inputs(required, props),
 	}
 }

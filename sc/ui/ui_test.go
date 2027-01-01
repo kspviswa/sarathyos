@@ -2,6 +2,7 @@ package ui
 
 import (
 	"io/fs"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -17,30 +18,38 @@ func read(t *testing.T, name string) string {
 
 func TestAllShellAssetsAreEmbedded(t *testing.T) {
 	names := Names()
-	if len(names) != 3 {
-		t.Fatalf("embedded assets = %v, want index.html + app.js + styles.css", names)
+	if len(names) != 4 {
+		t.Fatalf("embedded assets = %v, want index.html, app.js, icons.js and styles.css", names)
 	}
-	for _, want := range []string{"index.html", "app.js", "styles.css"} {
+	for _, want := range []string{"index.html", "app.js", "icons.js", "styles.css"} {
 		if len(read(t, want)) < 200 {
 			t.Errorf("%s looks like a stub (%d bytes)", want, len(read(t, want)))
 		}
 	}
 }
 
-func TestShellHasEverySpecScreen(t *testing.T) {
+func TestShellHasEveryScreen(t *testing.T) {
 	js := read(t, "app.js")
 	// Approvals are answered here, so losing that screen would leave requests stuck.
-	for _, screen := range []string{
-		"Status", "Approvals", "Folders", "Tools", "Grants", "Jobs", "Logs",
-	} {
-		if !strings.Contains(js, screen) {
-			t.Errorf("shell is missing the %q screen", screen)
+	for _, screen := range []string{"status", "approvals", "activity", "mac", "add", "folder"} {
+		if !strings.Contains(js, "\n  "+screen+": (") {
+			t.Errorf("no route for screen %q", screen)
 		}
 	}
-	for _, id := range []string{"status", "approvals", "folders", "tools", "grants", "jobs", "logs"} {
-		if !strings.Contains(js, `id: "`+id+`"`) {
-			t.Errorf("no route for screen %q", id)
+}
+
+// A misspelled icon falls back to a wrench, which says the wrong thing.
+func TestEveryIconExists(t *testing.T) {
+	icons, used := read(t, "icons.js"), 0
+	for _, m := range regexp.MustCompile(`(?:icon|iconButton|emptyState|pageHead)\("([a-z0-9-]+)"|iconName: "([a-z0-9-]+)"|: \["(?:[A-Z][A-Za-z ]+", ")?([a-z0-9-]+)"`).FindAllStringSubmatch(read(t, "app.js"), -1) {
+		name := m[1] + m[2] + m[3]
+		used++
+		if !strings.Contains(icons, `"`+name+`": `) {
+			t.Errorf("there is no icon %q", name)
 		}
+	}
+	if used < 40 {
+		t.Errorf("found only %d icons in use, so this check has stopped working", used)
 	}
 }
 

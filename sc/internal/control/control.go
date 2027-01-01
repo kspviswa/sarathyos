@@ -69,6 +69,12 @@ type Backend interface {
 	Workspaces() []string
 	// SetTool turns a tool on in the named workspaces, or off.
 	SetTool(name string, on bool, workspaces []string) error
+	// SetToolMode is the owner's choice for one tool in one folder: off, ask or free.
+	SetToolMode(name, workspace, mode string) error
+	// SetAgentLogin chooses between the owner's own setup and a separate key.
+	SetAgentLogin(name, how string) error
+	// Tree lists one level of a shared folder, with what is kept out.
+	Tree(workspace, rel string) (map[string]any, error)
 	// PendingApprovals returns requests waiting for the owner.
 	PendingApprovals() []map[string]any
 	// Decide answers one of them.
@@ -225,6 +231,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("POST /api/tools", s.handleSetTool)
+	mux.HandleFunc("POST /api/tools/mode", s.handleToolMode)
+	mux.HandleFunc("POST /api/agents", s.handleAgent)
+	mux.HandleFunc("GET /api/folders/tree", s.handleTree)
 	mux.HandleFunc("GET /api/approvals", s.handleApprovals)
 	mux.HandleFunc("POST /api/approvals/decide", s.handleDecide)
 	mux.HandleFunc("GET /api/grants", s.handleGrants)
@@ -340,6 +349,32 @@ func (s *Server) handleSetTool(w http.ResponseWriter, r *http.Request) {
 		Workspaces []string `json:"workspaces"`
 	}
 	s.apply(w, r, &req, func() error { return s.backend.SetTool(req.Name, req.On, req.Workspaces) })
+}
+
+func (s *Server) handleToolMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name      string `json:"name"`
+		Workspace string `json:"workspace"`
+		Mode      string `json:"mode"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.SetToolMode(req.Name, req.Workspace, req.Mode) })
+}
+
+func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name   string `json:"name"`
+		SignIn string `json:"sign_in"`
+	}
+	s.apply(w, r, &req, func() error { return s.backend.SetAgentLogin(req.Name, req.SignIn) })
+}
+
+func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
+	tree, err := s.backend.Tree(r.URL.Query().Get("folder"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tree)
 }
 
 func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
